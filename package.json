@@ -10,7 +10,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:rules": "npm --prefix tests/rules test"
   },
   "dependencies": {
     "firebase": "^13.5.1"

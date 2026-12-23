@@ -5,6 +5,7 @@ import { formatDate, valueOrDash } from '../utils/format.js';
 import { showToast } from './toast.js';
 import { openAuthModal } from './authModal.js';
 import { getAuthState } from '../services/auth.js';
+import { FAVORITES_SYNC_ENABLED, addFavorite, canPersist, isFavorite, removeFavorite } from '../services/favorites.js';
 
 // Ready-made sensitivity CARD (a library entry), not a generator.
 // Shape: { id, placeholder?, brand, model, image, ram, androidVersion, dpi,
@@ -49,18 +50,41 @@ export function sensitivityCard(card) {
   const favButton = h('button', {
     class: 'icon-btn icon-btn--fav',
     type: 'button',
-    'aria-pressed': 'false',
+    'aria-pressed': FAVORITES_SYNC_ENABLED && !card.placeholder && isFavorite(card.id) ? 'true' : 'false',
     'aria-label': `Favorite ${card.brand} ${card.model}`,
+    // Lets the favorites service refresh this button when favorites load.
+    'data-fav-id': FAVORITES_SYNC_ENABLED && !card.placeholder ? card.id : null,
     title: 'Favorite',
-    onClick: () => {
-      if (getAuthState().status !== 'signed-in') {
+    onClick: async () => {
+      const { status, user } = getAuthState();
+      if (status !== 'signed-in') {
         showToast('Sign in to save favorites.', { type: 'info' });
         openAuthModal('login');
         return;
       }
       const pressed = favButton.getAttribute('aria-pressed') !== 'true';
+
+      // Placeholder cards, or sync switched off: session-only, as before.
+      if (!canPersist(card)) {
+        favButton.setAttribute('aria-pressed', String(pressed));
+        showToast(pressed ? 'Marked as favorite (this session only for now).' : 'Removed from favorites.', { duration: 2400 });
+        return;
+      }
+
+      // Saved to the user's own Firestore subcollection.
       favButton.setAttribute('aria-pressed', String(pressed));
-      showToast(pressed ? 'Marked as favorite (this session only for now).' : 'Removed from favorites.', { duration: 2400 });
+      favButton.disabled = true;
+      try {
+        if (pressed) await addFavorite(user.uid, card.id);
+        else await removeFavorite(user.uid, card.id);
+        showToast(pressed ? 'Saved to your favorites.' : 'Removed from favorites.', { type: 'success', duration: 2000 });
+      } catch (error) {
+        console.error(error);
+        favButton.setAttribute('aria-pressed', String(!pressed));
+        showToast('Could not update your favorites. Please try again.', { type: 'error' });
+      } finally {
+        favButton.disabled = false;
+      }
     },
   }, icon('heart', 18));
 

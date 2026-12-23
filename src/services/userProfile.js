@@ -23,16 +23,29 @@ export function buildProfile(user) {
 }
 
 // Creates or updates users/{uid}. A no-op until PROFILE_SYNC_ENABLED is true.
+// First write creates the document WITH createdAt; later writes only change
+// displayName/photoURL/updatedAt, so createdAt is preserved (the proposed rules
+// reject any change to it). Names are trimmed to the 40-character rule limit
+// and only https photo URLs are stored.
 export async function ensureUserProfile(user) {
   if (!PROFILE_SYNC_ENABLED || !user) return null;
   const db = await getDb();
   if (!db) return null;
-  const { doc, serverTimestamp, setDoc } = await import('firebase/firestore');
+  const { doc, getDoc, serverTimestamp, setDoc, updateDoc } = await import('firebase/firestore');
   const { uid, displayName, photoURL } = buildProfile(user);
-  await setDoc(
-    doc(db, 'users', uid),
-    { displayName, photoURL, updatedAt: serverTimestamp() },
-    { merge: true },
-  );
+  const ref = doc(db, 'users', uid);
+  const safeName = String(displayName || 'Player').trim().slice(0, 40) || 'Player';
+  const safePhoto = typeof photoURL === 'string' && /^https:\/\//.test(photoURL) && photoURL.length <= 2048 ? photoURL : null;
+  const snap = await getDoc(ref);
+  if (!snap.exists()) {
+    await setDoc(ref, {
+      displayName: safeName,
+      photoURL: safePhoto,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    await updateDoc(ref, { displayName: safeName, photoURL: safePhoto, updatedAt: serverTimestamp() });
+  }
   return uid;
 }

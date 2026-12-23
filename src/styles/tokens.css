@@ -1,20 +1,21 @@
 :root {
-  --bg: #050506;
-  --bg-2: #0b0b0f;
-  --surface: #111116;
-  --surface-2: #17171e;
-  --line: #24242d;
-  --line-strong: #34343f;
-  --text: #f2f2f5;
-  --text-dim: #a2a2b0;
-  --text-faint: #6f6f7d;
+  /* Official theme: black + gold. Neutral blacks and charcoals for surfaces. */
+  --bg: #050505;
+  --bg-2: #0a0a0a;
+  --surface: #111111;
+  --surface-2: #181818;
+  --line: #262624;
+  --line-strong: #3a382f;
+  --text: #f5f5f2;
+  --text-dim: #adada5;
+  --text-faint: #77776f;
 
-  --red: #ff2a3d;
-  --red-bright: #ff4a5a;
-  --red-deep: #c2001a;
-  --red-glow: rgba(255, 42, 61, 0.45);
-  --red-soft: rgba(255, 42, 61, 0.12);
-  --gold: #ffb020;
+  --gold: #d4af37;          /* main metallic gold */
+  --gold-bright: #f5d061;   /* hover, highlights, focus */
+  --gold-deep: #a67c00;     /* gradient end, pressed */
+  --gold-glow: rgba(212, 175, 55, 0.40);
+  --gold-soft: rgba(212, 175, 55, 0.12);
+  --on-gold: #0b0a05;       /* text on gold surfaces */
   --ok: #2ee59d;
 
   --font-display: 'Orbitron', 'Exo 2', system-ui, sans-serif;
@@ -24,7 +25,7 @@
   --radius: 16px;
   --radius-lg: 22px;
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
-  --glow: 0 0 22px var(--red-glow);
+  --glow: 0 0 22px var(--gold-glow);
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
   --header-h: 68px;
   --container: 1200px;

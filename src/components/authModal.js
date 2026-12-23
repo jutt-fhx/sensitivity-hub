@@ -1,5 +1,5 @@
 import { h } from '../utils/dom.js';
-import { icon, googleLogo } from '../utils/icons.js';
+import { icon } from '../utils/icons.js';
 import { showToast } from './toast.js';
 import {
   friendlyAuthError,
@@ -23,7 +23,7 @@ export function openAuthModal(tab = 'login') {
   const nameInput = h('input', { class: 'input', type: 'text', name: 'displayName', autocomplete: 'nickname', maxlength: 40, placeholder: 'Your player name (optional)' });
   const nameField = h('label', { class: 'field' }, h('span', {}, 'Display name'), nameInput);
   const submit = h('button', { class: 'btn btn--primary btn--block', type: 'submit' });
-  const googleBtn = h('button', { class: 'btn btn--ghost btn--block', type: 'button' }, googleLogo(), 'Continue with Google');
+  const googleBtn = h('button', { class: 'btn btn--ghost btn--block', type: 'button' }, 'Continue with Google');
   const title = h('h2', { class: 'modal__title', id: 'auth-title' });
   const tabLogin = h('button', { class: 'tab', type: 'button', role: 'tab' }, 'Sign in');
   const tabRegister = h('button', { class: 'tab', type: 'button', role: 'tab' }, 'Create account');

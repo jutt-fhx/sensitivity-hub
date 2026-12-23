@@ -7,6 +7,7 @@ import { createRouter } from './router.js';
 import { createNavbar } from './components/navbar.js';
 import { createFooter } from './components/footer.js';
 import { initAuth, subscribeAuth } from './services/auth.js';
+import { initFavorites } from './services/favorites.js';
 import { renderHome } from './pages/home.js';
 import { renderSensitivityCards } from './pages/sensitivityCards.js';
 import { renderPlayerProfiles, renderSection } from './pages/section.js';
@@ -43,4 +44,5 @@ subscribeAuth(() => {
   if (router.current()?.path === '/player-profiles') router.rerender({ keepScroll: true });
 });
 
+initFavorites();
 initAuth();

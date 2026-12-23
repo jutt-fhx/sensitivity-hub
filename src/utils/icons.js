@@ -40,14 +40,6 @@ export function logoMark(size = 34) {
   const span = document.createElement('span');
   span.className = 'logo-mark';
   span.setAttribute('aria-hidden', 'true');
-  span.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 64 64"><defs><linearGradient id="lg-${size}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff4a5a"/><stop offset="1" stop-color="#d8001a"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="#0b0b0f"/><rect x="2" y="2" width="60" height="60" rx="12" fill="none" stroke="#ff2a3d" stroke-opacity=".5" stroke-width="2"/><path d="M32 11l17 9.5v23L32 53 15 43.5v-23z" fill="none" stroke="url(#lg-${size})" stroke-width="4" stroke-linejoin="round"/><circle cx="32" cy="32" r="5" fill="url(#lg-${size})"/><path d="M32 18v6M32 40v6M19 32h6M39 32h6" stroke="url(#lg-${size})" stroke-width="3" stroke-linecap="round"/></svg>`;
-  return span;
-}
-
-export function googleLogo() {
-  const span = document.createElement('span');
-  span.className = 'icon';
-  span.setAttribute('aria-hidden', 'true');
-  span.innerHTML = '<svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.200 9.100 3.600l6.800-6.800C35.800 2.400 30.300 0 24 0 14.600 0 6.500 5.400 2.600 13.200l7.900 6.100C12.400 13.600 17.700 9.500 24 9.500z"/><path fill="#4285F4" d="M46.500 24.500c0-1.600-.1-3.100-.4-4.500H24v9h12.700c-.6 3-2.300 5.500-4.800 7.200l7.600 5.900c4.400-4.100 7-10.100 7-17.600z"/><path fill="#FBBC05" d="M10.500 28.700c-.5-1.500-.8-3-.8-4.700s.3-3.200.8-4.700l-7.900-6.100C.9 16.500 0 20.100 0 24s.9 7.500 2.600 10.800l7.900-6.100z"/><path fill="#34A853" d="M24 48c6.500 0 11.900-2.100 15.900-5.800l-7.600-5.900c-2.100 1.400-4.900 2.300-8.300 2.300-6.300 0-11.600-4.100-13.500-9.800l-7.900 6.100C6.500 42.600 14.600 48 24 48z"/></svg>';
+  span.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 64 64"><defs><linearGradient id="lg-${size}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f5d061"/><stop offset="1" stop-color="#a67c00"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="#0b0b0f"/><rect x="2" y="2" width="60" height="60" rx="12" fill="none" stroke="#d4af37" stroke-opacity=".6" stroke-width="2"/><path d="M32 11l17 9.5v23L32 53 15 43.5v-23z" fill="none" stroke="url(#lg-${size})" stroke-width="4" stroke-linejoin="round"/><circle cx="32" cy="32" r="5" fill="url(#lg-${size})"/><path d="M32 18v6M32 40v6M19 32h6M39 32h6" stroke="url(#lg-${size})" stroke-width="3" stroke-linecap="round"/></svg>`;
   return span;
 }

@@ -56,6 +56,30 @@ In the Firebase console, also:
 
 The site uses hash-based routing (`#/path`) and relative asset paths, so it works under a `/<repo-name>/` project URL and survives refreshes.
 
+## Firestore rules and permission tests
+
+The live `firestore.rules` is **deny-all** and must stay that way until the proposed rules are tested and approved.
+The proposed rules are in `firestore.rules.proposed`. They have never been published.
+
+The permission tests in `tests/rules/` run **only against the local Firestore emulator** with a `demo-` project ID, so they cannot touch a real Firebase project. They keep their own dependencies, separate from the website's.
+
+Requirements: Node.js 24.12 or newer, and a Java runtime (JDK 25 or newer: firebase-tools 16 refuses older Java) for the emulator.
+
+```bash
+npm --prefix tests/rules ci     # once
+npm run test:rules              # starts the emulator, runs the tests, stops it
+```
+
+The same tests run on GitHub Actions through `.github/workflows/rules-tests.yml` when the rules or tests change. That workflow never deploys anything and needs no secrets.
+
+Admin management is **Console-only**: the proposed rules deny every client write to `admins/{uid}`. The official theme is black and gold (tokens in `src/styles/tokens.css`).
+
+Communication is **applications only**: there is no private messaging, public comment, live chat or announcement feature, and the proposed rules deny any such path. Several listings per user are not capped by the proposed rules, which is **provisional and unapproved**; the per-user listing limit is an unresolved owner decision and no number is assumed.
+
+**Status of the tests:** written, but not yet run by the author (the emulator could not be downloaded in the authoring environment). Treat results as unknown until `npm run test:rules` or the GitHub workflow prints real output. Also keep `PROFILE_SYNC_ENABLED` and `FAVORITES_SYNC_ENABLED` at `false` until then.
+
+Persistent favorites (`src/services/favorites.js`) are switched off by `FAVORITES_SYNC_ENABLED = false`. Do not enable it until the rules are published and the tests pass.
+
 ## Project structure
 
 ```
