@@ -1,0 +1,46 @@
+name: Firestore rules tests
+
+# Runs the permission tests against the LOCAL Firestore emulator only, using a
+# demo- project ID. It never contacts or changes a real Firebase project, never
+# deploys rules, and needs no Firebase credentials or secrets.
+on:
+  pull_request:
+    paths:
+      - 'firestore.rules*'
+      - 'tests/rules/**'
+      - '.github/workflows/rules-tests.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'firestore.rules*'
+      - 'tests/rules/**'
+      - '.github/workflows/rules-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tests/rules
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tests/rules/package-lock.json
+
+      # The Firestore emulator runs on Java.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - run: npm ci
+
+      - run: npm test
