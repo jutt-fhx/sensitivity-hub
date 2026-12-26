@@ -1,0 +1,19 @@
+# Emulator test attempt after path fix, 2026-12-26T04:08:05Z
+# Node: v24.24.0
+openjdk version "21.0.13.1" 2026-11-17
+---
+
+> ff-community-hub-rules-tests@0.1.0 pretest
+> node scripts/sync-rules.mjs
+
+[rules-sync] source : firestore.rules.proposed (repo root)
+[rules-sync] copy   : tests/rules/rules-under-test/firestore.rules.proposed
+[rules-sync] sha256 : c311537f6315cd639674277778213c5ec455695875621d5558d56bb4901d1ffb
+
+> ff-community-hub-rules-tests@0.1.0 test
+> firebase emulators:exec --only firestore --project demo-ffhub "node --test"
+
+i  emulators: Shutting down emulators.
+
+Error: firebase-tools no longer supports Java version before 25. Please install a JDK at version 25 or above to get a compatible runtime.
+⚠  Unable to fetch the CLI MOTD and remote config. This is not a fatal error, but may indicate an issue with your network connection.

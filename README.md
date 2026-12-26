@@ -70,6 +70,8 @@ npm --prefix tests/rules ci     # once
 npm run test:rules              # starts the emulator, runs the tests, stops it
 ```
 
+`npm test` first copies `firestore.rules.proposed` into `tests/rules/rules-under-test/` (a generated, gitignored copy), because firebase-tools only loads rules from inside the directory that holds its `firebase.json`. The emulator project id is `demo-ffhub`.
+
 The same tests run on GitHub Actions through `.github/workflows/rules-tests.yml` when the rules or tests change. That workflow never deploys anything and needs no secrets.
 
 Admin management is **Console-only**: the proposed rules deny every client write to `admins/{uid}`. The official theme is black and gold (tokens in `src/styles/tokens.css`).

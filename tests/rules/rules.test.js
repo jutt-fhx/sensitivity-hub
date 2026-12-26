@@ -2,7 +2,7 @@
 //
 // Runs ONLY against the local Firestore emulator with a demo- project ID, so it
 // can never read or write a real Firebase project. Run with `npm test` from this
-// folder (see README.md). The rules under test are ../../firestore.rules.proposed.
+// folder (see README.md). The rules under test are ../../firestore.rules.proposed (copied to rules-under-test/ by `npm test`).
 //
 // ADMIN MANAGEMENT IS CONSOLE-ONLY: every client write to admins/{uid} must be
 // denied. Tests that need a changed admin document simulate a Console edit.
@@ -27,7 +27,10 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 
-const RULES = readFileSync(new URL('../../firestore.rules.proposed', import.meta.url), 'utf8');
+// The emulator project (tests/rules) may only load rules from inside its own
+// directory, so `npm test` first copies ../../firestore.rules.proposed to
+// rules-under-test/ (see scripts/sync-rules.mjs). Tests and emulator read that copy.
+const RULES = readFileSync(new URL('./rules-under-test/firestore.rules.proposed', import.meta.url), 'utf8');
 
 // ---------- identities ----------
 const ALICE = 'alice'; // ordinary user, has a private and a public profile

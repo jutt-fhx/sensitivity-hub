@@ -37,3 +37,21 @@ To get real results: run `npm --prefix tests/rules ci` then `npm run test:rules`
 - Per-user team/guild listing limit: UNRESOLVED. The rules neither cap nor approve multiple listings.
 - Sensitivity value range and integer-ness: UNRESOLVED.
 - Allowed values for team and guild fields, application form fields, re-apply policy, backup and restore: UNRESOLVED.
+
+## Emulator path fix (follow-up)
+Error from GitHub Actions: `../../firestore.rules.proposed is outside of project directory`.
+
+Cause: `npm test` runs in `tests/rules/`, so firebase-tools uses `tests/rules/firebase.json` (the nearest one; the root `firebase.json` is the production config and is not used). Its rules path pointed two folders up, outside that project directory.
+
+Fix:
+- `tests/rules/scripts/sync-rules.mjs` (new): copies `firestore.rules.proposed` to `tests/rules/rules-under-test/` and verifies the SHA-256 matches. Runs automatically as npm's `pretest` hook.
+- `tests/rules/firebase.json`: rules path is now `rules-under-test/firestore.rules.proposed` (inside the project directory). Project id stays `demo-ffhub`.
+- `tests/rules/rules.test.js`: reads the same copy (one line changed; all 249 test cases untouched).
+- `tests/rules/package.json`: added `pretest`.
+- `.gitignore`: ignores the generated copy.
+- `README.md`: one explanatory paragraph.
+- `test-output/emulator-run-attempt-path-fix.txt` (new): real output of the latest attempt.
+
+Not changed: root `firebase.json` and `firestore.rules` (deny-all), Console-only admin management, the 13 permissions.
+
+Result in this sandbox: the sync step runs and the config path is inside the project directory, but the emulator still cannot start here (Java 21 installed, firebase-tools needs 25; emulator download blocked). **0 tests executed; no pass, fail or skipped counts exist.** The fix is therefore not yet confirmed by an emulator run: the GitHub Actions workflow (Java 25) is the first real check.
