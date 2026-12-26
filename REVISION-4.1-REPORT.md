@@ -55,3 +55,12 @@ Fix:
 Not changed: root `firebase.json` and `firestore.rules` (deny-all), Console-only admin management, the 13 permissions.
 
 Result in this sandbox: the sync step runs and the config path is inside the project directory, but the emulator still cannot start here (Java 21 installed, firebase-tools needs 25; emulator download blocked). **0 tests executed; no pass, fail or skipped counts exist.** The fix is therefore not yet confirmed by an emulator run: the GitHub Actions workflow (Java 25) is the first real check.
+
+## Revision 4.3: test instance mismatch fix
+GitHub Actions error: `Provided document reference is from a different Firestore instance.` in the test "a roster entry for a still-pending application is denied" (it built the batch with one `dbOf(BOB)` call and the document reference with another).
+
+Fix: that test now creates one `const db = dbOf(BOB)` and uses it for both `writeBatch(db)` and `doc(db, ...)`. Test intent is unchanged. The whole suite was inspected: the three helper functions that use batches (`adminWrite`, `blockWrite`, `decide`) already use a single `db` for the batch and all references, and no transactions exist. No other instance mix was found.
+
+Changed files: `tests/rules/rules.test.js` (that one test), `REVISION-4.1-REPORT.md`, `test-output/emulator-run-attempt-rev4-3.txt` (new). Rules, `firestore.rules`, the sync workflow, `demo-ffhub`, Console-only admin management and the 13 permissions are untouched. Still exactly 249 test cases.
+
+Local execution remains blocked (Java 21, emulator download refused), so no local counts exist. Counts must come from GitHub Actions.

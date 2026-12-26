@@ -874,8 +874,9 @@ describe('team applications: create, read, cancel, decide, ownership', () => {
       await ok(getDoc(doc(dbOf(ALICE), 'users', ALICE, 'memberships', 'teams_teamPub')));
     });
     test('a roster entry for a still-pending application is denied', async () => {
-      const b = writeBatch(dbOf(BOB));
-      b.set(doc(dbOf(BOB), 'teams', 'teamPub', 'members', ALICE), { uid: ALICE, role: 'member', joinedAt: T() });
+      const db = dbOf(BOB);
+      const b = writeBatch(db);
+      b.set(doc(db, 'teams', 'teamPub', 'members', ALICE), { uid: ALICE, role: 'member', joinedAt: T() });
       await no(b.commit());
     });
     test('a roster entry for someone who never applied is denied', () =>
