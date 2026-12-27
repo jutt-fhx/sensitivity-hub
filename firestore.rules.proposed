@@ -1,8 +1,9 @@
 rules_version = '2';
 
-// PROPOSED RULES (revision 3) - NOT DEPLOYED, NOT YET RUN AGAINST AN EMULATOR.
-// The live file is firestore.rules (deny-all). It stays that way until these
-// pass the emulator tests in tests/rules and the owner approves.
+// PROPOSED RULES (revision 4.4, corrected) - NOT DEPLOYED.
+// The live file is firestore.rules (deny-all). It stays that way until the
+// official emulator tests pass, an independent review is done and the owner
+// approves. Test status for this revision: REVISION-4.4-REPORT.md.
 //
 // Anything not matched below stays denied (Firestore's default).
 //
@@ -15,8 +16,11 @@ rules_version = '2';
 //  - Admins hold ONLY the permission strings the owner listed in their
 //    admins/{uid}.permissions (13 kept for future controlled authorization).
 //    No permission = no access. Admins never inherit Super Admin power.
-//  - Block/unblock must be written in the SAME batch as an adminLogs entry
-//    (existsAfter/getAfter).
+//  - Block/unblock, listing moderation and listing deletion must be written in
+//    the SAME batch as an adminLogs entry. Every log entry, forced or not, must
+//    describe a change the same actor makes in that batch.
+//  - Team/guild listings are closed, never deleted, by leaders. A Super Admin
+//    deletion leaves a permanent tombstone so the ID can never be reused.
 //  - Communication is APPLICATIONS ONLY: no private messaging, public comments
 //    or live chat. Every notification is a fixed template, never free text.
 //
@@ -93,6 +97,15 @@ service cloud.firestore {
             || get(blockPath(request.auth.uid)).data.blocked != true);
     }
 
+    // Accounts that can never be blocked: every superAdmin and every ACTIVE
+    // admin. A deactivated admin is an ordinary account for blocking purposes.
+    function isProtected(uid) {
+      return exists(adminPath(uid))
+        && (get(adminPath(uid)).data.role == 'superAdmin'
+            || (get(adminPath(uid)).data.role == 'admin'
+                && get(adminPath(uid)).data.get('active', false) == true));
+    }
+
     // ---------------------------------------------------------------
     // Forced audit trail for privileged identity changes: the write must
     // carry logId, and an adminLogs/{logId} document that did NOT exist before
@@ -109,6 +122,53 @@ service cloud.firestore {
         && existsAfter(logPath(id))
         && getAfter(logPath(id)).data.actorUid == request.auth.uid
         && getAfter(logPath(id)).data.targetPath == target;
+    }
+
+    // ---------------------------------------------------------------
+    // Audit truthfulness: a log entry is accepted only when its actor really
+    // makes the described change in the same batch.
+    // ---------------------------------------------------------------
+    function docAt(p) {
+      return /databases/$(database)/documents/$(p[0])/$(p[1]);
+    }
+
+    function stampedNow(t, byField, atField) {
+      return existsAfter(t)
+        && getAfter(t).data.get(byField, '') == request.auth.uid
+        && getAfter(t).data.get(atField, null) == request.time;
+    }
+
+    function removed(t) {
+      return exists(t) && !existsAfter(t);
+    }
+
+    function writeAudit(action, verb, t) {
+      return (action == verb + '.create' && !exists(t) && stampedNow(t, 'updatedBy', 'updatedAt'))
+        || (action == verb + '.update' && exists(t) && stampedNow(t, 'updatedBy', 'updatedAt'))
+        || (action == verb + '.delete' && removed(t));
+    }
+
+    function auditMatches(action, p, logId) {
+      let c = p[0];
+      let t = docAt(p);
+      return (c == 'userBlocks' && action in ['user.block', 'user.unblock']
+              && stampedNow(t, 'updatedBy', 'updatedAt')
+              && getAfter(t).data.logId == logId
+              && getAfter(t).data.blocked == (action == 'user.block'))
+        || (c in ['teams', 'guilds'] && action == 'listing.moderate'
+              && stampedNow(t, 'reviewedBy', 'reviewedAt')
+              && getAfter(t).data.get('logId', '') == logId)
+        || (c in ['teams', 'guilds'] && action == 'listing.delete' && removed(t))
+        || (c == 'sensitivityCards' && writeAudit(action, 'card', t))
+        || (isCurated(c) && writeAudit(action, 'content', t))
+        || (c == 'badges' && writeAudit(action, 'badge', t))
+        || (c == 'badgeAwards' && action == 'badge.award' && stampedNow(t, 'awardedBy', 'awardedAt'))
+        || (c == 'badgeAwards' && action == 'badge.revoke' && removed(t))
+        || (c == 'siteSettings' && action == 'settings.update' && stampedNow(t, 'updatedBy', 'updatedAt'))
+        || (c == 'reports' && action == 'report.handle' && stampedNow(t, 'handledBy', 'handledAt'))
+        || (c == 'cardSubmissions' && action == 'submission.decide' && stampedNow(t, 'decidedBy', 'decidedAt'))
+        || (isApplicationColl(c) && action == 'application.decide' && stampedNow(t, 'decidedBy', 'decidedAt'))
+        || (isApplicationColl(c) && action == 'membership.end' && stampedNow(t, 'endedBy', 'endedAt'));
     }
 
     // ===============================================================
@@ -155,6 +215,7 @@ service cloud.firestore {
         && d.updatedBy == request.auth.uid;
     }
 
+    // Despite the name, this includes ADDED and REMOVED keys (affectedKeys).
     function changedKeys() {
       return request.resource.data.diff(resource.data).affectedKeys();
     }
@@ -192,7 +253,10 @@ service cloud.firestore {
         && request.resource.data.actorUid == request.auth.uid
         && isStr(request.resource.data.action, 1, 60)
         && isStr(request.resource.data.targetPath, 1, 300)
-        && request.resource.data.createdAt == request.time;
+        && request.resource.data.targetPath.split('/').size() == 2
+        && request.resource.data.createdAt == request.time
+        && auditMatches(request.resource.data.action,
+                        request.resource.data.targetPath.split('/'), logId);
 
       allow update, delete: if false;
     }
@@ -213,8 +277,9 @@ service cloud.firestore {
       allow get: if isOwner(uid) || hasPerm('blockUsers');
       allow list: if hasPerm('blockUsers');
 
+      // Unblocking is always allowed, so a reactivated admin is not stuck blocked.
       allow create, update: if hasPerm('blockUsers')
-        && !exists(adminPath(uid))
+        && (request.resource.data.blocked == false || !isProtected(uid))
         && validBlock(request.resource.data)
         && pairedLog('userBlocks/' + uid);
 
@@ -294,12 +359,18 @@ service cloud.firestore {
           && isStr(request.resource.data.targetId, 1, 128)
           && mid == request.resource.data.targetColl + '_' + request.resource.data.targetId
           && request.resource.data.joinedAt == request.time
+          && notBlocked()
           && (isLeader(request.resource.data.targetColl, request.resource.data.targetId)
               || hasPerm(modPerm(request.resource.data.targetColl)))
-          && acceptedApp(request.resource.data.targetColl, request.resource.data.targetId, uid);
-        allow delete: if isOwner(uid)
-          || isLeader(resource.data.targetColl, resource.data.targetId)
-          || hasPerm(modPerm(resource.data.targetColl));
+          && acceptedApp(request.resource.data.targetColl, request.resource.data.targetId, uid)
+          && existsAfter(memberPath(request.resource.data.targetColl,
+                                    request.resource.data.targetId, uid));
+        // Only removable once the accepted application is ended in the same batch.
+        allow delete: if (isOwner(uid)
+              || (notBlocked()
+                  && (isLeader(resource.data.targetColl, resource.data.targetId)
+                      || hasPerm(modPerm(resource.data.targetColl)))))
+          && !stillAccepted(resource.data.targetColl, resource.data.targetId, uid);
       }
 
       // Notifications are FIXED TEMPLATES about decisions, never free text and
@@ -308,7 +379,9 @@ service cloud.firestore {
       match /notifications/{nid} {
         allow read: if isOwner(uid);
 
-        allow create: if request.resource.data.keys().hasOnly(
+        // Update is allowed only under the same conditions, so a leftover
+        // notification from an earlier application cannot block a new decision.
+        allow create, update: if request.resource.data.keys().hasOnly(
               ['type', 'refColl', 'refId', 'status', 'read', 'createdAt'])
           && request.resource.data.keys().hasAll(
               ['type', 'refColl', 'refId', 'status', 'read', 'createdAt'])
@@ -342,6 +415,20 @@ service cloud.firestore {
 
     function notifPath(uid, nid) {
       return /databases/$(database)/documents/users/$(uid)/notifications/$(nid);
+    }
+
+    function memberPath(coll, id, uid) {
+      return /databases/$(database)/documents/$(coll)/$(id)/members/$(uid);
+    }
+
+    function mirrorPath(coll, id, uid) {
+      return /databases/$(database)/documents/users/$(uid)/memberships/$(coll + '_' + id);
+    }
+
+    function freshNotice(uid, nid, status) {
+      return existsAfter(notifPath(uid, nid))
+        && getAfter(notifPath(uid, nid)).data.createdAt == request.time
+        && getAfter(notifPath(uid, nid)).data.status == status;
     }
 
     function decisionSource(coll, id) {
@@ -472,8 +559,10 @@ service cloud.firestore {
       // Only a super admin deletes; admins unpublish by setting status to draft.
       allow delete: if isSuperAdmin();
 
-      // Immutable version history (staff only). Written by convention next to
-      // each card change; forcing the pairing is a later-phase decision.
+      // Immutable version history (staff only). ID is 'v' + version, numbered
+      // from 1 without gaps, and the snapshot must equal the card as it stands
+      // after the write. Forcing a snapshot on EVERY card change is still a
+      // later-phase decision.
       match /versions/{versionId} {
         allow read: if hasPerm('manageCards');
         allow create: if hasPerm('manageCards')
@@ -481,6 +570,11 @@ service cloud.firestore {
           && request.resource.data.keys().hasAll(['version', 'snapshot', 'createdAt', 'createdBy'])
           && request.resource.data.version is int
           && request.resource.data.version >= 1
+          && versionId == 'v' + string(request.resource.data.version)
+          && (request.resource.data.version == 1
+              || exists(/databases/$(database)/documents/sensitivityCards/$(cardId)/versions/$('v' + string(request.resource.data.version - 1))))
+          && request.resource.data.snapshot
+               == getAfter(/databases/$(database)/documents/sensitivityCards/$(cardId)).data
           && request.resource.data.snapshot is map
           && request.resource.data.snapshot.size() <= 30
           && validSensitivity(request.resource.data.snapshot.sensitivity)
@@ -525,13 +619,15 @@ service cloud.firestore {
       // A reviewer decides once, and the decision notification is written in the
       // same batch (existsAfter).
       allow update: if hasPerm('reviewCardSubmissions') && notBlocked()
+        && resource.data.applicantUid != request.auth.uid
         && resource.data.status == 'pending'
         && request.resource.data.status in ['approved', 'rejected']
         && changedKeys().hasOnly(['status', 'updatedAt', 'decidedBy', 'decidedAt'])
         && request.resource.data.decidedBy == request.auth.uid
         && request.resource.data.decidedAt == request.time
         && request.resource.data.updatedAt == request.time
-        && existsAfter(notifPath(resource.data.applicantUid, 'cardSubmissions_' + subId));
+        && freshNotice(resource.data.applicantUid, 'cardSubmissions_' + subId,
+                       request.resource.data.status);
 
       allow delete: if (isOwner(resource.data.applicantUid) && resource.data.status == 'cancelled')
         || isSuperAdmin();
@@ -559,7 +655,15 @@ service cloud.firestore {
     function validCuratedBody(d) {
       return d.size() <= 30
         && d.status in ['draft', 'published', 'archived']
+        && (!('title' in d) || d.title is string)
         && imageRefOrAbsent(d, 'imageUrl');
+    }
+
+    // registrationOpen gates tournament registrations; no other collection has it.
+    function curatedFieldsOk(coll, d) {
+      return coll == 'tournaments'
+        ? (!('registrationOpen' in d) || d.registrationOpen is bool)
+        : !('registrationOpen' in d);
     }
 
     match /{coll}/{docId} {
@@ -568,10 +672,12 @@ service cloud.firestore {
 
       allow create: if isCurated(coll) && hasPerm(curatedPerm(coll))
         && validCuratedBody(request.resource.data)
+        && curatedFieldsOk(coll, request.resource.data)
         && stampsOnCreate(request.resource.data);
 
       allow update: if isCurated(coll) && hasPerm(curatedPerm(coll))
         && validCuratedBody(request.resource.data)
+        && curatedFieldsOk(coll, request.resource.data)
         && stampsOnUpdate(request.resource.data);
 
       allow delete: if isCurated(coll) && isSuperAdmin();
@@ -604,12 +710,16 @@ service cloud.firestore {
       allow delete: if hasPerm('manageTournaments');
     }
 
-    // Site settings: single document 'global'.
+    // Site settings: single PUBLIC document 'global'. Never put private
+    // configuration here. A new public field needs a reviewed rules change.
     match /siteSettings/{settingId} {
-      allow get, list: if true;
+      allow get: if settingId == 'global';
+      allow list: if false;
       allow create, update: if hasPerm('manageSettings')
         && settingId == 'global'
-        && request.resource.data.size() <= 20
+        && request.resource.data.keys().hasOnly(['maintenanceMode', 'updatedAt', 'updatedBy'])
+        && (!('maintenanceMode' in request.resource.data)
+            || request.resource.data.maintenanceMode is bool)
         && request.resource.data.updatedAt == request.time
         && request.resource.data.updatedBy == request.auth.uid;
       allow delete: if isSuperAdmin();
@@ -617,9 +727,9 @@ service cloud.firestore {
 
     // ===============================================================
     // 7. Team and guild listings (moderated), applications, members
-    // The document ID is automatic, so these rules do not stop a user from creating
-    // several listings. That is PROVISIONAL and UNAPPROVED: the per-user listing
-    // limit is an UNRESOLVED owner decision and no number is assumed here.
+    // Listing IDs are chosen by the client, so deletion must never free an ID
+    // (see listingTombstones). The per-user listing limit is an UNRESOLVED owner
+    // decision; these rules do not cap it and assume no number.
     // ===============================================================
     function isListing(coll) {
       return coll in ['teams', 'guilds'];
@@ -641,6 +751,19 @@ service cloud.firestore {
       return listColl == 'teams' ? 'teamApplications' : 'guildApplications';
     }
 
+    function appPath(listColl, tid, uid) {
+      return /databases/$(database)/documents/$(appCollOf(listColl))/$(tid + '_' + uid);
+    }
+
+    function stillAccepted(listColl, tid, uid) {
+      return existsAfter(appPath(listColl, tid, uid))
+        && getAfter(appPath(listColl, tid, uid)).data.status == 'accepted';
+    }
+
+    function tombstonePath(coll, id) {
+      return /databases/$(database)/documents/listingTombstones/$(coll + '_' + id);
+    }
+
     function acceptedApp(listColl, tid, uid) {
       return getAfter(/databases/$(database)/documents/$(appCollOf(listColl))/$(tid + '_' + uid))
                .data.status == 'accepted';
@@ -650,7 +773,7 @@ service cloud.firestore {
       return d.keys().hasOnly(['name', 'leaderUid', 'requirements', 'preferredMode',
                                'playstyle', 'language', 'playingTimes', 'playerExperience',
                                'recruitmentOpen', 'status', 'createdAt', 'updatedAt',
-                               'reviewedBy', 'reviewedAt'])
+                               'reviewedBy', 'reviewedAt', 'reviewedRevision', 'logId'])
         && d.keys().hasAll(['name', 'leaderUid', 'recruitmentOpen', 'status',
                             'createdAt', 'updatedAt'])
         && isStr(d.name, 1, 60)
@@ -666,7 +789,8 @@ service cloud.firestore {
     function guildBody(d) {
       return d.keys().hasOnly(['name', 'leaderUid', 'logo', 'description', 'level', 'rules',
                                'recruitmentOpen', 'status', 'verified', 'rank',
-                               'createdAt', 'updatedAt', 'reviewedBy', 'reviewedAt'])
+                               'createdAt', 'updatedAt', 'reviewedBy', 'reviewedAt',
+                               'reviewedRevision', 'logId'])
         && d.keys().hasAll(['name', 'leaderUid', 'recruitmentOpen', 'status',
                             'createdAt', 'updatedAt'])
         && isStr(d.name, 1, 60)
@@ -683,9 +807,35 @@ service cloud.firestore {
       return coll == 'teams' ? teamBody(d) : guildBody(d);
     }
 
-    // Fields only staff may set or change.
+    // Fields only staff may set.
     function staffOnlyFields() {
-      return ['verified', 'rank', 'reviewedBy', 'reviewedAt'];
+      return ['verified', 'rank', 'reviewedBy', 'reviewedAt', 'reviewedRevision', 'logId'];
+    }
+
+    // SUBSTANTIVE = public content. Everything else a leader can change
+    // (recruitmentOpen, closing, updatedAt) is operational.
+    function substantiveFields() {
+      return ['name', 'logo', 'description', 'level', 'rules', 'requirements',
+              'preferredMode', 'playstyle', 'language', 'playingTimes', 'playerExperience'];
+    }
+
+    // A substantive edit must drop verification and rank in the same write; any
+    // other edit must leave them exactly as they were.
+    function leaderTrustOk() {
+      return changedKeys().hasAny(substantiveFields())
+        ? (request.resource.data.get('verified', false) == false
+           && request.resource.data.get('rank', null) == null)
+        : !changedKeys().hasAny(['verified', 'rank']);
+    }
+
+    // Publishing or verifying must name the revision the moderator reviewed, so
+    // content changed after they read it cannot slip through.
+    function reviewedCurrent() {
+      return ((!('status' in changedKeys()) || request.resource.data.status != 'published')
+              && (request.resource.data.get('verified', false) != true
+                  || resource.data.get('verified', false) == true))
+        || ('reviewedRevision' in changedKeys()
+            && request.resource.data.reviewedRevision == resource.data.updatedAt);
     }
 
     match /{coll}/{id} {
@@ -694,8 +844,10 @@ service cloud.firestore {
             || resource.data.leaderUid == request.auth.uid
             || hasPerm(modPerm(coll)));
 
-      // The leader creates a listing; it always starts as 'pending'.
+      // The leader creates a listing; it always starts as 'pending'. An ID that
+      // was ever deleted can never be used again.
       allow create: if isListing(coll) && notBlocked()
+        && !exists(tombstonePath(coll, id))
         && request.resource.data.leaderUid == request.auth.uid
         && listingBody(coll, request.resource.data)
         && request.resource.data.status == 'pending'
@@ -705,57 +857,86 @@ service cloud.firestore {
 
       // Leader edits. Content edits send the listing back to 'pending'; the leader
       // may toggle recruiting or close it without a new review. The leader can never
-      // publish, change the leader, or touch staff-only fields.
+      // publish, change the leader, or gain verification or rank.
       allow update: if isListing(coll) && notBlocked()
         && resource.data.leaderUid == request.auth.uid
         && request.resource.data.leaderUid == resource.data.leaderUid
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.updatedAt == request.time
-        && !changedKeys().hasAny(staffOnlyFields())
+        && !changedKeys().hasAny(['reviewedBy', 'reviewedAt', 'reviewedRevision', 'logId'])
         && (
-          (changedKeys().hasOnly(['recruitmentOpen', 'updatedAt']))
+          (changedKeys().hasOnly(['recruitmentOpen', 'updatedAt'])
+              && request.resource.data.recruitmentOpen is bool)
           || (request.resource.data.status == 'closed'
               && changedKeys().hasOnly(['status', 'updatedAt']))
           || (request.resource.data.status == 'pending'
+              && leaderTrustOk()
               && listingBody(coll, request.resource.data))
         );
 
-      // Moderators: review, take down, verify and rank. Nothing else.
+      // Moderators: review, take down, verify and rank. Nothing else, never on
+      // their own listing (Super Admins included), and always with an audit log. Closing or rejecting
+      // does not require the stored content to be valid.
       allow update: if isListing(coll) && hasPerm(modPerm(coll))
+        && resource.data.leaderUid != request.auth.uid
         && changedKeys().hasOnly(['status', 'reviewedBy', 'reviewedAt', 'updatedAt',
-                                  'verified', 'rank'])
+                                  'verified', 'rank', 'reviewedRevision', 'logId'])
         && request.resource.data.status in ['pending', 'published', 'rejected', 'closed']
         && request.resource.data.updatedAt == request.time
-        && (!('status' in changedKeys())
-            || (request.resource.data.reviewedBy == request.auth.uid
-                && request.resource.data.reviewedAt == request.time))
-        && listingBody(coll, request.resource.data);
+        && request.resource.data.reviewedBy == request.auth.uid
+        && request.resource.data.reviewedAt == request.time
+        && reviewedCurrent()
+        && (listingBody(coll, request.resource.data)
+            || (request.resource.data.status in ['rejected', 'closed']
+                && !changedKeys().hasAny(['verified', 'rank'])))
+        && pairedLog(coll + '/' + id);
 
-      allow delete: if isListing(coll)
-        && (resource.data.leaderUid == request.auth.uid || isSuperAdmin());
+      // Leaders close; only a Super Admin deletes, and only with a tombstone.
+      allow delete: if isListing(coll) && isSuperAdmin()
+        && existsAfter(tombstonePath(coll, id));
+    }
+
+    // Permanent markers for deleted listing IDs. Before deleting a listing in the
+    // Firebase Console, create its tombstone first (see README).
+    match /listingTombstones/{tombId} {
+      allow get, list: if isStaff();
+      allow create: if isSuperAdmin()
+        && request.resource.data.keys().hasOnly(['coll', 'listingId', 'deletedBy', 'deletedAt', 'logId'])
+        && request.resource.data.keys().hasAll(['coll', 'listingId', 'deletedBy', 'deletedAt', 'logId'])
+        && request.resource.data.coll in ['teams', 'guilds']
+        && tombId == request.resource.data.coll + '_' + request.resource.data.listingId
+        && request.resource.data.deletedBy == request.auth.uid
+        && request.resource.data.deletedAt == request.time
+        && exists(listingPath(request.resource.data.coll, request.resource.data.listingId))
+        && !existsAfter(listingPath(request.resource.data.coll, request.resource.data.listingId))
+        && pairedLog(request.resource.data.coll + '/' + request.resource.data.listingId);
+      allow update, delete: if false;
     }
 
     // Members roster. Created only for an accepted application.
+    // Ordinary members cannot list the roster.
     match /{coll}/{id}/members/{memberUid} {
       allow get: if isListing(coll)
         && (isOwner(memberUid) || isLeader(coll, id) || hasPerm(modPerm(coll))
             || exists(/databases/$(database)/documents/publicProfiles/$(memberUid)));
       allow list: if isListing(coll)
-        && (isLeader(coll, id) || hasPerm(modPerm(coll))
-            || exists(/databases/$(database)/documents/$(coll)/$(id)/members/$(request.auth.uid)));
+        && (isLeader(coll, id) || hasPerm(modPerm(coll)));
 
-      allow create: if isListing(coll)
+      allow create: if isListing(coll) && notBlocked()
         && (isLeader(coll, id) || hasPerm(modPerm(coll)))
         && request.resource.data.keys().hasOnly(['uid', 'role', 'joinedAt'])
         && request.resource.data.keys().hasAll(['uid', 'role', 'joinedAt'])
         && request.resource.data.uid == memberUid
         && request.resource.data.role == 'member'
         && request.resource.data.joinedAt == request.time
-        && acceptedApp(coll, id, memberUid);
+        && acceptedApp(coll, id, memberUid)
+        && existsAfter(mirrorPath(coll, id, memberUid));
 
       allow update: if false;
       allow delete: if isListing(coll)
-        && (isOwner(memberUid) || isLeader(coll, id) || hasPerm(modPerm(coll)));
+        && (isOwner(memberUid)
+            || (notBlocked() && (isLeader(coll, id) || hasPerm(modPerm(coll)))))
+        && !stillAccepted(coll, id, memberUid);
     }
 
     // There is deliberately NO announcements, messages, comments or chat
@@ -767,7 +948,8 @@ service cloud.firestore {
     // registrations share one shape. Doc ID = targetId + '_' + applicantUid, so
     // one record per person per target. Statuses:
     // pending -> accepted | rejected (leader / permitted staff), pending -> cancelled
-    // (applicant). Free-text messages are deliberately NOT supported.
+    // (applicant), accepted -> ended (teams and guilds: left or removed; the cycle
+    // is copied to history/) -> pending (the applicant applies again). Free-text messages are deliberately NOT supported.
     // ---------------------------------------------------------------
     function isApplicationColl(c) {
       return c in ['teamApplications', 'guildApplications', 'tournamentRegistrations'];
@@ -783,6 +965,25 @@ service cloud.firestore {
       return c == 'teamApplications' ? 'moderateTeams'
            : c == 'guildApplications' ? 'moderateGuilds'
            : 'manageTournaments';
+    }
+
+    function historyPath(c, appId, decidedAt) {
+      return /databases/$(database)/documents/$(c)/$(appId)/history/$(string(decidedAt.toMillis()));
+    }
+
+    function validNewApp(c, appId) {
+      return isApplicationColl(c)
+        && request.resource.data.keys().hasOnly(['applicantUid', 'targetId', 'status',
+                                                 'submittedAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['applicantUid', 'targetId', 'status',
+                                                'submittedAt', 'updatedAt'])
+        && request.resource.data.applicantUid == request.auth.uid
+        && isStr(request.resource.data.targetId, 1, 128)
+        && appId == request.resource.data.targetId + '_' + request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.submittedAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && targetOpen(c, request.resource.data.targetId);
     }
 
     // The target must be published and currently accepting applications.
@@ -805,17 +1006,29 @@ service cloud.firestore {
             || canDecide(coll, resource.data.targetId));
 
       allow create: if isApplicationColl(coll) && notBlocked()
-        && request.resource.data.keys().hasOnly(['applicantUid', 'targetId', 'status',
-                                                 'submittedAt', 'updatedAt'])
-        && request.resource.data.keys().hasAll(['applicantUid', 'targetId', 'status',
-                                                'submittedAt', 'updatedAt'])
-        && request.resource.data.applicantUid == request.auth.uid
-        && isStr(request.resource.data.targetId, 1, 128)
-        && appId == request.resource.data.targetId + '_' + request.auth.uid
-        && request.resource.data.status == 'pending'
-        && request.resource.data.submittedAt == request.time
+        && validNewApp(coll, appId);
+
+      // Apply again after membership ended: replaces the whole document; the
+      // earlier cycle is already preserved in history/.
+      allow update: if (coll == 'teamApplications' || coll == 'guildApplications')
+        && resource.data.status == 'ended'
+        && notBlocked()
+        && validNewApp(coll, appId);
+
+      // End an accepted application. The member (left), leader or moderator
+      // (removed). The roster entry and mirror must be gone after the batch.
+      allow update: if (coll == 'teamApplications' || coll == 'guildApplications')
+        && resource.data.status == 'accepted'
+        && request.resource.data.status == 'ended'
+        && (isOwner(resource.data.applicantUid)
+            || (notBlocked() && canDecide(coll, resource.data.targetId)))
+        && changedKeys().hasOnly(['status', 'updatedAt', 'endedBy', 'endedAt'])
+        && request.resource.data.endedBy == request.auth.uid
+        && request.resource.data.endedAt == request.time
         && request.resource.data.updatedAt == request.time
-        && targetOpen(coll, request.resource.data.targetId);
+        && !existsAfter(memberPath(targetColl(coll), resource.data.targetId, resource.data.applicantUid))
+        && !existsAfter(mirrorPath(targetColl(coll), resource.data.targetId, resource.data.applicantUid))
+        && existsAfter(historyPath(coll, appId, resource.data.decidedAt));
 
       // Applicant cancels their own pending application.
       allow update: if isApplicationColl(coll)
@@ -830,18 +1043,47 @@ service cloud.firestore {
       allow update: if isApplicationColl(coll) && notBlocked()
         && canDecide(coll, resource.data.targetId)
         && resource.data.status == 'pending'
+        && resource.data.applicantUid != request.auth.uid
         && request.resource.data.status in ['accepted', 'rejected']
         && changedKeys().hasOnly(['status', 'updatedAt', 'decidedBy', 'decidedAt'])
         && request.resource.data.decidedBy == request.auth.uid
         && request.resource.data.decidedAt == request.time
         && request.resource.data.updatedAt == request.time
-        && existsAfter(notifPath(resource.data.applicantUid, coll + '_' + appId));
+        && freshNotice(resource.data.applicantUid, coll + '_' + appId,
+                       request.resource.data.status);
 
       // Only a cancelled application can be removed by its applicant (re-apply).
       // The policy for rejected applications is UNRESOLVED.
       allow delete: if isApplicationColl(coll)
         && ((isOwner(resource.data.applicantUid) && resource.data.status == 'cancelled')
-            || isSuperAdmin());
+            || (isSuperAdmin()
+                && !exists(memberPath(targetColl(coll), resource.data.targetId,
+                                      resource.data.applicantUid))));
+    }
+
+    // Immutable record of each finished membership. One per cycle: the ID is the
+    // decision time in milliseconds.
+    match /{coll}/{appId}/history/{historyId} {
+      allow get, list: if isApplicationColl(coll) && signedIn()
+        && (resource.data.applicantUid == request.auth.uid
+            || canDecide(coll, resource.data.targetId));
+
+      allow create: if (coll == 'teamApplications' || coll == 'guildApplications')
+        && signedIn()
+        && get(decisionSource(coll, appId)).data.status == 'accepted'
+        && getAfter(decisionSource(coll, appId)).data.status == 'ended'
+        && historyId == string(get(decisionSource(coll, appId)).data.decidedAt.toMillis())
+        && request.resource.data.keys().hasOnly(['applicantUid', 'targetId', 'submittedAt',
+              'decidedBy', 'decidedAt', 'endedBy', 'endedAt'])
+        && request.resource.data.applicantUid == get(decisionSource(coll, appId)).data.applicantUid
+        && request.resource.data.targetId == get(decisionSource(coll, appId)).data.targetId
+        && request.resource.data.submittedAt == get(decisionSource(coll, appId)).data.submittedAt
+        && request.resource.data.decidedBy == get(decisionSource(coll, appId)).data.decidedBy
+        && request.resource.data.decidedAt == get(decisionSource(coll, appId)).data.decidedAt
+        && request.resource.data.endedBy == request.auth.uid
+        && request.resource.data.endedAt == request.time;
+
+      allow update, delete: if false;
     }
 
     // ===============================================================

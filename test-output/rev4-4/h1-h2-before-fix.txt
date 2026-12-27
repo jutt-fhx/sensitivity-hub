@@ -1,0 +1,40 @@
+Stand-in emulator: hidane 0.7.0 (NOT the official Firestore emulator). H1/H2 on 4.3 rules.
+▶ H1: listing ID takeover
+  ✖ H1 teams: the leader cannot delete the listing (257.229812ms)
+  ✖ H1 teams: nobody can take over the ID and decide the old applications (202.8664ms)
+  ✖ H1 teams: a closed listing ID cannot be reused (242.995345ms)
+  ✖ H1 teams: Super Admin cannot delete without leaving a tombstone (107.827848ms)
+  ✖ H1 teams: after a Super Admin deletion the ID stays reserved (101.307052ms)
+  ✖ H1 guilds: the leader cannot delete the listing (112.047878ms)
+  ✖ H1 guilds: nobody can take over the ID and decide the old applications (181.113136ms)
+  ✖ H1 guilds: a closed listing ID cannot be reused (180.751577ms)
+  ✖ H1 guilds: Super Admin cannot delete without leaving a tombstone (84.747915ms)
+  ✖ H1 guilds: after a Super Admin deletion the ID stays reserved (82.76876ms)
+✖ H1: listing ID takeover (1575.342471ms)
+▶ H2: moderator lock-out
+  ✖ H2: the leader cannot store a non-boolean recruitmentOpen (88.923302ms)
+  ✔ H2: valid boolean toggles still work (142.04033ms)
+  ✖ H2: a moderator can still take the listing down after a bad leader write (164.290716ms)
+  ✖ H2: a moderator and the Super Admin can close a listing that already holds bad data (87.602662ms)
+✖ H2: moderator lock-out (483.561726ms)
+ℹ tests 14
+ℹ suites 2
+ℹ pass 1
+ℹ fail 13
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+✖ failing tests:
+✖ H1 teams: the leader cannot delete the listing (257.229812ms)
+✖ H1 teams: nobody can take over the ID and decide the old applications (202.8664ms)
+✖ H1 teams: a closed listing ID cannot be reused (242.995345ms)
+✖ H1 teams: Super Admin cannot delete without leaving a tombstone (107.827848ms)
+✖ H1 teams: after a Super Admin deletion the ID stays reserved (101.307052ms)
+✖ H1 guilds: the leader cannot delete the listing (112.047878ms)
+✖ H1 guilds: nobody can take over the ID and decide the old applications (181.113136ms)
+✖ H1 guilds: a closed listing ID cannot be reused (180.751577ms)
+✖ H1 guilds: Super Admin cannot delete without leaving a tombstone (84.747915ms)
+✖ H1 guilds: after a Super Admin deletion the ID stays reserved (82.76876ms)
+✖ H2: the leader cannot store a non-boolean recruitmentOpen (88.923302ms)
+✖ H2: a moderator can still take the listing down after a bad leader write (164.290716ms)
+✖ H2: a moderator and the Super Admin can close a listing that already holds bad data (87.602662ms)

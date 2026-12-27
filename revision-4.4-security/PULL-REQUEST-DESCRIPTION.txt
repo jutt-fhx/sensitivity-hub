@@ -1,0 +1,7 @@
+Title: Revision 4.4: security hardening (proposed rules and tests only). DO NOT MERGE
+
+- Hardens firestore.rules.proposed. firestore.rules (deny-all) is unchanged.
+- Nothing is deployed and no rules are published.
+- 361 tests. They pass on a third-party stand-in emulator only; this PR is the first official run.
+- Open items are listed in REVISION-4.4-VERIFICATION-REPORT.md.
+- Do not merge before independent review and owner approval. Merging to main deploys the site.

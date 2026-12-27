@@ -59,7 +59,7 @@ The site uses hash-based routing (`#/path`) and relative asset paths, so it work
 ## Firestore rules and permission tests
 
 The live `firestore.rules` is **deny-all** and must stay that way until the proposed rules are tested and approved.
-The proposed rules are in `firestore.rules.proposed`. They have never been published.
+The proposed rules (Revision 4.4) are in `firestore.rules.proposed`. This project has never deployed them.
 
 The permission tests in `tests/rules/` run **only against the local Firestore emulator** with a `demo-` project ID, so they cannot touch a real Firebase project. They keep their own dependencies, separate from the website's.
 
@@ -78,7 +78,24 @@ Admin management is **Console-only**: the proposed rules deny every client write
 
 Communication is **applications only**: there is no private messaging, public comment, live chat or announcement feature, and the proposed rules deny any such path. Several listings per user are not capped by the proposed rules, which is **provisional and unapproved**; the per-user listing limit is an unresolved owner decision and no number is assumed.
 
-**Status of the tests:** written, but not yet run by the author (the emulator could not be downloaded in the authoring environment). Treat results as unknown until `npm run test:rules` or the GitHub workflow prints real output. Also keep `PROFILE_SYNC_ENABLED` and `FAVORITES_SYNC_ENABLED` at `false` until then.
+**Status of the tests (Revision 4.4):** the Revision 4.3 suite (249 tests) was reported passing on GitHub Actions. The corrected Revision 4.4 suite (361 tests) has passed only against a third-party stand-in emulator; it has **not yet run on the official emulator**. See `REVISION-4.4-REPORT.md` and `REVISION-4.4-VERIFICATION-REPORT.md`. Keep `PROFILE_SYNC_ENABLED` and `FAVORITES_SYNC_ENABLED` at `false`.
+
+### Deleting a team or guild (Console only)
+
+Leaders close listings; they never delete them. A deleted ID must never become free, or its old applications and membership records could be taken over. A Super Admin delete from a client must write a tombstone in the same batch. The Firebase Console skips the rules, so there **do this first**:
+
+1. Create `listingTombstones/teams_<listingId>` (or `guilds_<listingId>`) with exactly these five fields: `coll` (`teams` or `guilds`), `listingId`, `deletedBy` (your UID), `deletedAt` (timestamp), `logId` (the ID of the log in step 2).
+2. Create `adminLogs/<logId>` with `actorUid` (your UID), `action` (`listing.delete`), `targetPath` (`teams/<listingId>` or `guilds/<listingId>`), `createdAt` (timestamp).
+3. Then delete the listing document. Do not delete the tombstone, log, applications or history.
+
+### What a client must do (Revision 4.4)
+
+- Ending a membership is one batch: application to `ended` (with `endedBy`, `endedAt`), a `history/{decidedAt in ms}` record, and removal of the roster entry and membership mirror.
+- Adding a member writes the roster entry and the mirror in one batch.
+- A substantive guild edit also sets `verified: false` and `rank: null` if they were set.
+- Nobody, including a Super Admin, can approve their own submission, application or listing. Another permitted account must do it.
+- Publishing or verifying a listing sends `reviewedRevision` (the `updatedAt` the moderator read), a `logId` and the matching `adminLogs` entry.
+- Card version IDs are `v1`, `v2`, ... and the snapshot equals the stored card.
 
 Persistent favorites (`src/services/favorites.js`) are switched off by `FAVORITES_SYNC_ENABLED = false`. Do not enable it until the rules are published and the tests pass.
 

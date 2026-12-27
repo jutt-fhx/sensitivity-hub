@@ -1,0 +1,26 @@
+Stand-in emulator: hidane 0.7.0 (NOT the official Firestore emulator). H1/H2 on 4.4 rules.
+▶ H1: listing ID takeover
+  ✔ H1 teams: the leader cannot delete the listing (264.180323ms)
+  ✔ H1 teams: nobody can take over the ID and decide the old applications (269.296155ms)
+  ✔ H1 teams: a closed listing ID cannot be reused (255.824576ms)
+  ✔ H1 teams: Super Admin cannot delete without leaving a tombstone (90.826102ms)
+  ✔ H1 teams: after a Super Admin deletion the ID stays reserved (216.018043ms)
+  ✔ H1 guilds: the leader cannot delete the listing (100.098096ms)
+  ✔ H1 guilds: nobody can take over the ID and decide the old applications (169.811117ms)
+  ✔ H1 guilds: a closed listing ID cannot be reused (160.066527ms)
+  ✔ H1 guilds: Super Admin cannot delete without leaving a tombstone (95.673694ms)
+  ✔ H1 guilds: after a Super Admin deletion the ID stays reserved (134.977142ms)
+✔ H1: listing ID takeover (1779.511442ms)
+▶ H2: moderator lock-out
+  ✔ H2: the leader cannot store a non-boolean recruitmentOpen (178.395701ms)
+  ✔ H2: valid boolean toggles still work (117.841411ms)
+  ✔ H2: a moderator can still take the listing down after a bad leader write (98.179438ms)
+  ✔ H2: a moderator and the Super Admin can close a listing that already holds bad data (145.514086ms)
+✔ H2: moderator lock-out (540.61217ms)
+ℹ tests 14
+ℹ suites 2
+ℹ pass 14
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0

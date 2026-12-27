@@ -1,0 +1,1117 @@
+rules_version = '2';
+
+// PROPOSED RULES (revision 4.4) - NOT DEPLOYED.
+// The live file is firestore.rules (deny-all). It stays that way until the
+// official emulator tests pass, an independent review is done and the owner
+// approves. Test status for this revision: REVISION-4.4-REPORT.md.
+//
+// Anything not matched below stays denied (Firestore's default).
+//
+// Design documents: see the "Firebase integration proposal" (authorization
+// model first). Short version:
+//  - Roles live ONLY in admins/{uid}. Admin management is CONSOLE-ONLY: every
+//    client write to admins/{uid} is denied, so the original Super Admin
+//    document cannot be created, removed, downgraded or edited from the website
+//    by anyone, including the Super Admin.
+//  - Admins hold ONLY the permission strings the owner listed in their
+//    admins/{uid}.permissions (13 kept for future controlled authorization).
+//    No permission = no access. Admins never inherit Super Admin power.
+//  - Block/unblock, listing moderation and listing deletion must be written in
+//    the SAME batch as an adminLogs entry. Every log entry, forced or not, must
+//    describe a change the same actor makes in that batch.
+//  - Team/guild listings are closed, never deleted, by leaders. A Super Admin
+//    deletion leaves a permanent tombstone so the ID can never be reused.
+//  - Communication is APPLICATIONS ONLY: no private messaging, public comments
+//    or live chat. Every notification is a fixed template, never free text.
+//
+// UNRESOLVED (needs the owner / the master specification):
+//  - upper bound and integer-ness of sensitivity values (only "number >= 0")
+//  - allowed values / formats for team and guild fields (length limits only)
+//  - application form fields, re-apply policy, per-user listing limit (UNRESOLVED:
+//    these rules neither cap nor approve multiple listings; no number is invented)
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // 1. Identity, roles, permissions
+    // ===============================================================
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function adminPath(uid) {
+      return /databases/$(database)/documents/admins/$(uid);
+    }
+
+    function hasRoleDoc() {
+      return signedIn() && exists(adminPath(request.auth.uid));
+    }
+
+    function roleDoc() {
+      return get(adminPath(request.auth.uid)).data;
+    }
+
+    // The original owner. Console-created; no client can write such a document.
+    function isSuperAdmin() {
+      return hasRoleDoc() && roleDoc().role == 'superAdmin';
+    }
+
+    // An admin only counts while 'active' is true (soft revoke).
+    function isActiveAdmin() {
+      return hasRoleDoc() && roleDoc().role == 'admin'
+        && roleDoc().get('active', false) == true;
+    }
+
+    function isStaff() {
+      return isSuperAdmin() || isActiveAdmin();
+    }
+
+    // Super Admin has everything. An Admin has ONLY what was granted.
+    function hasPerm(p) {
+      return isSuperAdmin()
+        || (isActiveAdmin() && p in roleDoc().get('permissions', []));
+    }
+
+    function permissionKeys() {
+      return ['manageCards', 'reviewCardSubmissions', 'manageContent', 'manageEvents',
+              'manageTournaments', 'moderateTeams', 'moderateGuilds', 'moderateProfiles',
+              'handleReports', 'blockUsers', 'manageBadges', 'manageSettings', 'viewUsers'];
+    }
+
+    // ---------------------------------------------------------------
+    // Blocks
+    // ---------------------------------------------------------------
+    function blockPath(uid) {
+      return /databases/$(database)/documents/userBlocks/$(uid);
+    }
+
+    // True for signed-in users who are not blocked. Used on every write that
+    // is visible to other people.
+    function notBlocked() {
+      return signedIn()
+        && (!exists(blockPath(request.auth.uid))
+            || get(blockPath(request.auth.uid)).data.blocked != true);
+    }
+
+    // Accounts that can never be blocked: every superAdmin and every ACTIVE
+    // admin. A deactivated admin is an ordinary account for blocking purposes.
+    function isProtected(uid) {
+      return exists(adminPath(uid))
+        && (get(adminPath(uid)).data.role == 'superAdmin'
+            || (get(adminPath(uid)).data.role == 'admin'
+                && get(adminPath(uid)).data.get('active', false) == true));
+    }
+
+    // ---------------------------------------------------------------
+    // Forced audit trail for privileged identity changes: the write must
+    // carry logId, and an adminLogs/{logId} document that did NOT exist before
+    // must be created in the same batch, by the same actor, for this target.
+    // ---------------------------------------------------------------
+    function logPath(id) {
+      return /databases/$(database)/documents/adminLogs/$(id);
+    }
+
+    function pairedLog(target) {
+      let id = request.resource.data.logId;
+      return id is string && id.size() > 0 && id.size() <= 64
+        && !exists(logPath(id))
+        && existsAfter(logPath(id))
+        && getAfter(logPath(id)).data.actorUid == request.auth.uid
+        && getAfter(logPath(id)).data.targetPath == target;
+    }
+
+    // ---------------------------------------------------------------
+    // Audit truthfulness: a log entry is accepted only when its actor really
+    // makes the described change in the same batch.
+    // ---------------------------------------------------------------
+    function docAt(p) {
+      return /databases/$(database)/documents/$(p[0])/$(p[1]);
+    }
+
+    function stampedNow(t, byField, atField) {
+      return existsAfter(t)
+        && getAfter(t).data.get(byField, '') == request.auth.uid
+        && getAfter(t).data.get(atField, null) == request.time;
+    }
+
+    function removed(t) {
+      return exists(t) && !existsAfter(t);
+    }
+
+    function writeAudit(action, verb, t) {
+      return (action == verb + '.create' && !exists(t) && stampedNow(t, 'updatedBy', 'updatedAt'))
+        || (action == verb + '.update' && exists(t) && stampedNow(t, 'updatedBy', 'updatedAt'))
+        || (action == verb + '.delete' && removed(t));
+    }
+
+    function auditMatches(action, p, logId) {
+      let c = p[0];
+      let t = docAt(p);
+      return (c == 'userBlocks' && action in ['user.block', 'user.unblock']
+              && stampedNow(t, 'updatedBy', 'updatedAt')
+              && getAfter(t).data.logId == logId
+              && getAfter(t).data.blocked == (action == 'user.block'))
+        || (c in ['teams', 'guilds'] && action == 'listing.moderate'
+              && stampedNow(t, 'reviewedBy', 'reviewedAt')
+              && getAfter(t).data.get('logId', '') == logId)
+        || (c in ['teams', 'guilds'] && action == 'listing.delete' && removed(t))
+        || (c == 'sensitivityCards' && writeAudit(action, 'card', t))
+        || (isCurated(c) && writeAudit(action, 'content', t))
+        || (c == 'badges' && writeAudit(action, 'badge', t))
+        || (c == 'badgeAwards' && action == 'badge.award' && stampedNow(t, 'awardedBy', 'awardedAt'))
+        || (c == 'badgeAwards' && action == 'badge.revoke' && removed(t))
+        || (c == 'siteSettings' && action == 'settings.update' && stampedNow(t, 'updatedBy', 'updatedAt'))
+        || (c == 'reports' && action == 'report.handle' && stampedNow(t, 'handledBy', 'handledAt'))
+        || (c == 'cardSubmissions' && action == 'submission.decide' && stampedNow(t, 'decidedBy', 'decidedAt'))
+        || (isApplicationColl(c) && action == 'application.decide' && stampedNow(t, 'decidedBy', 'decidedAt'))
+        || (isApplicationColl(c) && action == 'membership.end' && stampedNow(t, 'endedBy', 'endedAt'));
+    }
+
+    // ===============================================================
+    // 2. Validation helpers
+    // ===============================================================
+    function isStr(v, min, max) {
+      return v is string && v.size() >= min && v.size() <= max;
+    }
+
+    function optStr(d, k, max) {
+      return !(k in d) || d[k] == null || isStr(d[k], 0, max);
+    }
+
+    function httpsUrlOrAbsent(d, k) {
+      return !(k in d) || d[k] == null
+        || (isStr(d[k], 9, 2048) && d[k].matches('^https://.*'));
+    }
+
+    // Images: an https URL or a repository asset path. No Firebase Storage.
+    function imageRefOrAbsent(d, k) {
+      return !(k in d) || d[k] == null
+        || (isStr(d[k], 1, 2048)
+            && (d[k].matches('^https://.*')
+                || d[k].matches('^assets/[A-Za-z0-9_-][A-Za-z0-9._/-]*$')));
+    }
+
+    // UNRESOLVED: no upper bound and no integer-only rule is assumed.
+    // Only "a number that is not negative" is enforced until the owner decides.
+    function isScore(v) {
+      return v is number && v >= 0;
+    }
+
+    function stampsOnCreate(d) {
+      return d.createdAt == request.time
+        && d.updatedAt == request.time
+        && d.createdBy == request.auth.uid
+        && d.updatedBy == request.auth.uid;
+    }
+
+    function stampsOnUpdate(d) {
+      return d.createdAt == resource.data.createdAt
+        && d.createdBy == resource.data.createdBy
+        && d.updatedAt == request.time
+        && d.updatedBy == request.auth.uid;
+    }
+
+    function changedKeys() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    // ===============================================================
+    // 3. admins/{uid}  (CONSOLE-ONLY management, approved decision)
+    // Admin documents are created, edited, deactivated and removed ONLY in the
+    // Firebase Console (which bypasses rules). No client can write this path:
+    // not an admin, not a second superAdmin, not the original Super Admin from
+    // the website. Roles and the 13 permission strings below are read by the
+    // rules; a future approved admin-management feature would need a new, reviewed
+    // rules revision.
+    //
+    // Expected shape of an admin document (written in the Console):
+    //   role: 'admin' | 'superAdmin'
+    //   permissions: list of strings from permissionKeys() (admins only)
+    //   active: bool (an admin counts only while true; superAdmin ignores it)
+    // ===============================================================
+    match /admins/{uid} {
+      allow get: if isOwner(uid) || isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // adminLogs/{logId}  create-only, actor-stamped, protected
+    // ---------------------------------------------------------------
+    match /adminLogs/{logId} {
+      allow get, list: if isSuperAdmin()
+        || (isStaff() && resource.data.actorUid == request.auth.uid);
+
+      allow create: if isStaff()
+        && request.resource.data.keys().hasOnly(['actorUid', 'action', 'targetPath', 'createdAt'])
+        && request.resource.data.keys().hasAll(['actorUid', 'action', 'targetPath', 'createdAt'])
+        && request.resource.data.actorUid == request.auth.uid
+        && isStr(request.resource.data.action, 1, 60)
+        && isStr(request.resource.data.targetPath, 1, 300)
+        && request.resource.data.targetPath.split('/').size() == 2
+        && request.resource.data.createdAt == request.time
+        && auditMatches(request.resource.data.action,
+                        request.resource.data.targetPath.split('/'), logId);
+
+      allow update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // userBlocks/{uid}  block / unblock (soft state, logged)
+    // An admin or the owner can never be blocked.
+    // ---------------------------------------------------------------
+    function validBlock(d) {
+      return d.keys().hasOnly(['blocked', 'updatedAt', 'updatedBy', 'logId'])
+        && d.keys().hasAll(['blocked', 'updatedAt', 'updatedBy', 'logId'])
+        && d.blocked is bool
+        && d.updatedAt == request.time
+        && d.updatedBy == request.auth.uid;
+    }
+
+    match /userBlocks/{uid} {
+      allow get: if isOwner(uid) || hasPerm('blockUsers');
+      allow list: if hasPerm('blockUsers');
+
+      // Unblocking is always allowed, so a reactivated admin is not stuck blocked.
+      allow create, update: if hasPerm('blockUsers')
+        && (request.resource.data.blocked == false || !isProtected(uid))
+        && validBlock(request.resource.data)
+        && pairedLog('userBlocks/' + uid);
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // 4. Profiles: private (users) and public (publicProfiles, opt-in)
+    // ===============================================================
+    function profileFieldsOk(d) {
+      return isStr(d.displayName, 1, 40)
+        && httpsUrlOrAbsent(d, 'photoURL')
+        && optStr(d, 'nickname', 30)
+        && optStr(d, 'gameUid', 20)
+        && optStr(d, 'favoriteCharacter', 40)
+        && optStr(d, 'preferredMode', 40)
+        && optStr(d, 'introduction', 500);
+    }
+
+    function validUserFields(d) {
+      return d.keys().hasOnly(['displayName', 'photoURL', 'nickname', 'gameUid',
+                               'favoriteCharacter', 'preferredMode', 'introduction',
+                               'createdAt', 'updatedAt'])
+        && d.keys().hasAll(['displayName', 'createdAt', 'updatedAt'])
+        && profileFieldsOk(d);
+    }
+
+    match /users/{uid} {
+      allow get: if isOwner(uid) || hasPerm('viewUsers');
+      allow list: if hasPerm('viewUsers');
+
+      allow create: if isOwner(uid)
+        && validUserFields(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isOwner(uid)
+        && validUserFields(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if isOwner(uid) || isSuperAdmin();
+
+      // Persistent favorites (doc ID = card ID, published cards only).
+      match /favorites/{cardId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && request.resource.data.keys().hasOnly(['cardId', 'createdAt'])
+          && request.resource.data.cardId == cardId
+          && request.resource.data.createdAt == request.time
+          && get(/databases/$(database)/documents/sensitivityCards/$(cardId)).data.status
+               == 'published';
+        allow delete: if isOwner(uid);
+      }
+
+      // Recently viewed. Doc ID = itemType + '_' + itemId; only viewedAt changes.
+      match /recentlyViewed/{viewId} {
+        allow read: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && request.resource.data.keys().hasOnly(['itemType', 'itemId', 'viewedAt'])
+          && request.resource.data.keys().hasAll(['itemType', 'itemId', 'viewedAt'])
+          && request.resource.data.itemType in ['card', 'news', 'glitch', 'combo',
+                                                'tournament', 'event', 'team', 'guild']
+          && isStr(request.resource.data.itemId, 1, 128)
+          && viewId == request.resource.data.itemType + '_' + request.resource.data.itemId
+          && request.resource.data.viewedAt == request.time;
+        allow delete: if isOwner(uid);
+      }
+
+      // Team / guild membership mirror. Created by the leader (or moderator)
+      // only for an ACCEPTED application; the member may leave (delete).
+      match /memberships/{mid} {
+        allow read: if isOwner(uid) || hasPerm('viewUsers');
+        allow create: if request.resource.data.keys().hasOnly(['targetColl', 'targetId', 'joinedAt'])
+          && request.resource.data.keys().hasAll(['targetColl', 'targetId', 'joinedAt'])
+          && request.resource.data.targetColl in ['teams', 'guilds']
+          && isStr(request.resource.data.targetId, 1, 128)
+          && mid == request.resource.data.targetColl + '_' + request.resource.data.targetId
+          && request.resource.data.joinedAt == request.time
+          && notBlocked()
+          && (isLeader(request.resource.data.targetColl, request.resource.data.targetId)
+              || hasPerm(modPerm(request.resource.data.targetColl)))
+          && acceptedApp(request.resource.data.targetColl, request.resource.data.targetId, uid)
+          && existsAfter(memberPath(request.resource.data.targetColl,
+                                    request.resource.data.targetId, uid));
+        // Only removable once the accepted application is ended in the same batch.
+        allow delete: if (isOwner(uid)
+              || (notBlocked()
+                  && (isLeader(resource.data.targetColl, resource.data.targetId)
+                      || hasPerm(modPerm(resource.data.targetColl)))))
+          && !stillAccepted(resource.data.targetColl, resource.data.targetId, uid);
+      }
+
+      // Notifications are FIXED TEMPLATES about decisions, never free text and
+      // never user-to-user messages. Only the person who made the decision (in
+      // the same batch) can create one.
+      match /notifications/{nid} {
+        allow read: if isOwner(uid);
+
+        // Update is allowed only under the same conditions, so a leftover
+        // notification from an earlier application cannot block a new decision.
+        allow create, update: if request.resource.data.keys().hasOnly(
+              ['type', 'refColl', 'refId', 'status', 'read', 'createdAt'])
+          && request.resource.data.keys().hasAll(
+              ['type', 'refColl', 'refId', 'status', 'read', 'createdAt'])
+          && request.resource.data.refColl in ['teamApplications', 'guildApplications',
+                                               'tournamentRegistrations', 'cardSubmissions']
+          && isStr(request.resource.data.refId, 1, 200)
+          && nid == request.resource.data.refColl + '_' + request.resource.data.refId
+          && request.resource.data.type
+               == (request.resource.data.refColl == 'cardSubmissions'
+                   ? 'submission.decision' : 'application.decision')
+          && request.resource.data.status in ['accepted', 'rejected', 'approved']
+          && request.resource.data.read == false
+          && request.resource.data.createdAt == request.time
+          && get(decisionSource(request.resource.data.refColl, request.resource.data.refId))
+               .data.status == 'pending'
+          && getAfter(decisionSource(request.resource.data.refColl, request.resource.data.refId))
+               .data.status == request.resource.data.status
+          && getAfter(decisionSource(request.resource.data.refColl, request.resource.data.refId))
+               .data.applicantUid == uid
+          && getAfter(decisionSource(request.resource.data.refColl, request.resource.data.refId))
+               .data.decidedBy == request.auth.uid;
+
+        // The owner may only flip the read flag.
+        allow update: if isOwner(uid)
+          && changedKeys().hasOnly(['read'])
+          && request.resource.data.read is bool;
+
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    function notifPath(uid, nid) {
+      return /databases/$(database)/documents/users/$(uid)/notifications/$(nid);
+    }
+
+    function memberPath(coll, id, uid) {
+      return /databases/$(database)/documents/$(coll)/$(id)/members/$(uid);
+    }
+
+    function mirrorPath(coll, id, uid) {
+      return /databases/$(database)/documents/users/$(uid)/memberships/$(coll + '_' + id);
+    }
+
+    function freshNotice(uid, nid, status) {
+      return existsAfter(notifPath(uid, nid))
+        && getAfter(notifPath(uid, nid)).data.createdAt == request.time
+        && getAfter(notifPath(uid, nid)).data.status == status;
+    }
+
+    function decisionSource(coll, id) {
+      return /databases/$(database)/documents/$(coll)/$(id);
+    }
+
+    // Public profile: exists ONLY if the user opted in. Creating the document is
+    // the opt-in; deleting it is the opt-out. Never contains private fields.
+    function validPublicProfile(d) {
+      return d.keys().hasOnly(['nickname', 'photoURL', 'gameUid', 'favoriteCharacter',
+                               'preferredMode', 'introduction', 'createdAt', 'updatedAt'])
+        && d.keys().hasAll(['nickname', 'createdAt', 'updatedAt'])
+        && isStr(d.nickname, 1, 30)
+        && httpsUrlOrAbsent(d, 'photoURL')
+        && optStr(d, 'gameUid', 20)
+        && optStr(d, 'favoriteCharacter', 40)
+        && optStr(d, 'preferredMode', 40)
+        && optStr(d, 'introduction', 500);
+    }
+
+    match /publicProfiles/{uid} {
+      allow get, list: if true;
+
+      allow create: if isOwner(uid) && notBlocked()
+        && validPublicProfile(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isOwner(uid) && notBlocked()
+        && validPublicProfile(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+
+      // Owner opts out; moderators may take a profile down.
+      allow delete: if isOwner(uid) || hasPerm('moderateProfiles');
+    }
+
+    // ---------------------------------------------------------------
+    // badges (definitions) and badgeAwards/{uid_badgeId}
+    // ---------------------------------------------------------------
+    match /badges/{badgeId} {
+      allow get, list: if true;
+      allow create: if hasPerm('manageBadges')
+        && request.resource.data.keys().hasOnly(['name', 'description', 'icon', 'createdAt',
+                                                 'updatedAt', 'createdBy', 'updatedBy'])
+        && request.resource.data.keys().hasAll(['name', 'createdAt', 'updatedAt',
+                                                'createdBy', 'updatedBy'])
+        && isStr(request.resource.data.name, 1, 40)
+        && optStr(request.resource.data, 'description', 200)
+        && imageRefOrAbsent(request.resource.data, 'icon')
+        && stampsOnCreate(request.resource.data);
+      allow update: if hasPerm('manageBadges')
+        && request.resource.data.keys().hasOnly(['name', 'description', 'icon', 'createdAt',
+                                                 'updatedAt', 'createdBy', 'updatedBy'])
+        && isStr(request.resource.data.name, 1, 40)
+        && optStr(request.resource.data, 'description', 200)
+        && imageRefOrAbsent(request.resource.data, 'icon')
+        && stampsOnUpdate(request.resource.data);
+      allow delete: if isSuperAdmin();
+    }
+
+    // Visible to the owner, to staff, and to everyone only if the user has an
+    // opt-in public profile (query must filter on uid).
+    match /badgeAwards/{awardId} {
+      allow get, list: if isOwner(resource.data.uid)
+        || hasPerm('manageBadges') || hasPerm('viewUsers')
+        || exists(/databases/$(database)/documents/publicProfiles/$(resource.data.uid));
+      allow create: if hasPerm('manageBadges')
+        && request.resource.data.keys().hasOnly(['uid', 'badgeId', 'awardedBy', 'awardedAt'])
+        && request.resource.data.keys().hasAll(['uid', 'badgeId', 'awardedBy', 'awardedAt'])
+        && awardId == request.resource.data.uid + '_' + request.resource.data.badgeId
+        && request.resource.data.awardedBy == request.auth.uid
+        && request.resource.data.awardedAt == request.time
+        && exists(/databases/$(database)/documents/badges/$(request.resource.data.badgeId));
+      allow update: if false;
+      allow delete: if hasPerm('manageBadges');
+    }
+
+    // ===============================================================
+    // 5. Sensitivity cards (ready-made cards, not a generator)
+    // ===============================================================
+    function validSensitivity(s) {
+      return s is map
+        && s.keys().hasOnly(['general', 'redDot', 'scope2x', 'scope4x', 'sniper', 'freeLook'])
+        && s.keys().hasAll(['general', 'redDot', 'scope2x', 'scope4x', 'sniper', 'freeLook'])
+        && isScore(s.general)
+        && isScore(s.redDot)
+        && isScore(s.scope2x)
+        && isScore(s.scope4x)
+        && isScore(s.sniper)
+        && isScore(s.freeLook);
+    }
+
+    function validCardBody(d) {
+      return d.keys().hasOnly([
+            'brandId', 'brand', 'model', 'imageUrl', 'ram', 'androidVersion', 'dpi',
+            'sensitivity', 'verified', 'featured', 'popularRank', 'status',
+            'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && d.keys().hasAll([
+            'brandId', 'brand', 'model', 'sensitivity', 'verified', 'status',
+            'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isStr(d.brandId, 1, 40)
+        && isStr(d.brand, 1, 40)
+        && isStr(d.model, 1, 80)
+        && imageRefOrAbsent(d, 'imageUrl')
+        && optStr(d, 'ram', 20)
+        && optStr(d, 'androidVersion', 20)
+        && (!('dpi' in d) || d.dpi == null || (d.dpi is int && d.dpi > 0))
+        && validSensitivity(d.sensitivity)
+        && d.verified is bool
+        && (!('featured' in d) || d.featured is bool)
+        && (!('popularRank' in d) || d.popularRank == null
+            || (d.popularRank is int && d.popularRank >= 1))
+        && d.status in ['draft', 'published'];
+    }
+
+    match /sensitivityCards/{cardId} {
+      allow get, list: if resource.data.status == 'published' || hasPerm('manageCards');
+
+      allow create: if hasPerm('manageCards')
+        && validCardBody(request.resource.data)
+        && stampsOnCreate(request.resource.data);
+
+      allow update: if hasPerm('manageCards')
+        && validCardBody(request.resource.data)
+        && stampsOnUpdate(request.resource.data);
+
+      // Only a super admin deletes; admins unpublish by setting status to draft.
+      allow delete: if isSuperAdmin();
+
+      // Immutable version history (staff only). ID is 'v' + version, numbered
+      // from 1 without gaps, and the snapshot must equal the card as it stands
+      // after the write. Forcing a snapshot on EVERY card change is still a
+      // later-phase decision.
+      match /versions/{versionId} {
+        allow read: if hasPerm('manageCards');
+        allow create: if hasPerm('manageCards')
+          && request.resource.data.keys().hasOnly(['version', 'snapshot', 'createdAt', 'createdBy'])
+          && request.resource.data.keys().hasAll(['version', 'snapshot', 'createdAt', 'createdBy'])
+          && request.resource.data.version is int
+          && request.resource.data.version >= 1
+          && versionId == 'v' + string(request.resource.data.version)
+          && (request.resource.data.version == 1
+              || exists(/databases/$(database)/documents/sensitivityCards/$(cardId)/versions/$('v' + string(request.resource.data.version - 1))))
+          && request.resource.data.snapshot
+               == getAfter(/databases/$(database)/documents/sensitivityCards/$(cardId)).data
+          && request.resource.data.snapshot is map
+          && request.resource.data.snapshot.size() <= 30
+          && validSensitivity(request.resource.data.snapshot.sensitivity)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.createdBy == request.auth.uid;
+        allow update, delete: if false;
+      }
+    }
+
+    // User-submitted cards: moderated, never published directly.
+    match /cardSubmissions/{subId} {
+      allow get, list: if (signedIn() && resource.data.applicantUid == request.auth.uid)
+        || hasPerm('reviewCardSubmissions');
+
+      allow create: if signedIn() && notBlocked()
+        && request.resource.data.keys().hasOnly([
+              'applicantUid', 'brand', 'model', 'ram', 'androidVersion', 'dpi',
+              'sensitivity', 'imageUrl', 'status', 'submittedAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll([
+              'applicantUid', 'brand', 'model', 'sensitivity', 'status',
+              'submittedAt', 'updatedAt'])
+        && request.resource.data.applicantUid == request.auth.uid
+        && isStr(request.resource.data.brand, 1, 40)
+        && isStr(request.resource.data.model, 1, 80)
+        && optStr(request.resource.data, 'ram', 20)
+        && optStr(request.resource.data, 'androidVersion', 20)
+        && (!('dpi' in request.resource.data) || request.resource.data.dpi == null
+            || (request.resource.data.dpi is int && request.resource.data.dpi > 0))
+        && imageRefOrAbsent(request.resource.data, 'imageUrl')
+        && validSensitivity(request.resource.data.sensitivity)
+        && request.resource.data.status == 'pending'
+        && request.resource.data.submittedAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      // The submitter may cancel while pending.
+      allow update: if isOwner(resource.data.applicantUid)
+        && resource.data.status == 'pending'
+        && request.resource.data.status == 'cancelled'
+        && changedKeys().hasOnly(['status', 'updatedAt'])
+        && request.resource.data.updatedAt == request.time;
+
+      // A reviewer decides once, and the decision notification is written in the
+      // same batch (existsAfter).
+      allow update: if hasPerm('reviewCardSubmissions') && notBlocked()
+        && (resource.data.applicantUid != request.auth.uid || isSuperAdmin())
+        && resource.data.status == 'pending'
+        && request.resource.data.status in ['approved', 'rejected']
+        && changedKeys().hasOnly(['status', 'updatedAt', 'decidedBy', 'decidedAt'])
+        && request.resource.data.decidedBy == request.auth.uid
+        && request.resource.data.decidedAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && freshNotice(resource.data.applicantUid, 'cardSubmissions_' + subId,
+                       request.resource.data.status);
+
+      allow delete: if (isOwner(resource.data.applicantUid) && resource.data.status == 'cancelled')
+        || isSuperAdmin();
+    }
+
+    // ===============================================================
+    // 6. Staff-curated collections (visitor-readable when published)
+    // The explicit lists make the wildcard safe: any other collection name
+    // matches nothing here and stays denied.
+    // Field schemas of each collection are UNRESOLVED (master specification);
+    // only common guard-rails are enforced.
+    // ===============================================================
+    function isCurated(coll) {
+      return coll in [
+        'deviceBrands', 'tournaments', 'characterCombos', 'glitches',
+        'news', 'characters', 'weapons', 'maps', 'events'];
+    }
+
+    function curatedPerm(coll) {
+      return coll == 'tournaments' ? 'manageTournaments'
+           : coll == 'events' ? 'manageEvents'
+           : 'manageContent';
+    }
+
+    function validCuratedBody(d) {
+      return d.size() <= 30
+        && d.status in ['draft', 'published', 'archived']
+        && (!('title' in d) || d.title is string)
+        && imageRefOrAbsent(d, 'imageUrl');
+    }
+
+    // registrationOpen gates tournament registrations; no other collection has it.
+    function curatedFieldsOk(coll, d) {
+      return coll == 'tournaments'
+        ? (!('registrationOpen' in d) || d.registrationOpen is bool)
+        : !('registrationOpen' in d);
+    }
+
+    match /{coll}/{docId} {
+      allow get, list: if isCurated(coll)
+        && (resource.data.status == 'published' || hasPerm(curatedPerm(coll)));
+
+      allow create: if isCurated(coll) && hasPerm(curatedPerm(coll))
+        && validCuratedBody(request.resource.data)
+        && curatedFieldsOk(coll, request.resource.data)
+        && stampsOnCreate(request.resource.data);
+
+      allow update: if isCurated(coll) && hasPerm(curatedPerm(coll))
+        && validCuratedBody(request.resource.data)
+        && curatedFieldsOk(coll, request.resource.data)
+        && stampsOnUpdate(request.resource.data);
+
+      allow delete: if isCurated(coll) && isSuperAdmin();
+    }
+
+    // Tournament matches and bracket positions (round + position fields).
+    match /tournaments/{tid}/matches/{mid} {
+      allow get, list: if get(/databases/$(database)/documents/tournaments/$(tid)).data.status
+                            == 'published'
+        || hasPerm('manageTournaments');
+      allow create, update: if hasPerm('manageTournaments')
+        && request.resource.data.keys().hasOnly(['round', 'position', 'teamA', 'teamB',
+                                                 'scoreA', 'scoreB', 'status', 'startsAt',
+                                                 'updatedAt', 'updatedBy'])
+        && request.resource.data.keys().hasAll(['round', 'position', 'status',
+                                                'updatedAt', 'updatedBy'])
+        && request.resource.data.round is int && request.resource.data.round >= 1
+        && request.resource.data.position is int && request.resource.data.position >= 1
+        && optStr(request.resource.data, 'teamA', 80)
+        && optStr(request.resource.data, 'teamB', 80)
+        && (!('scoreA' in request.resource.data)
+            || (request.resource.data.scoreA is int && request.resource.data.scoreA >= 0))
+        && (!('scoreB' in request.resource.data)
+            || (request.resource.data.scoreB is int && request.resource.data.scoreB >= 0))
+        && request.resource.data.status in ['scheduled', 'live', 'completed']
+        && (!('startsAt' in request.resource.data)
+            || request.resource.data.startsAt is timestamp)
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedBy == request.auth.uid;
+      allow delete: if hasPerm('manageTournaments');
+    }
+
+    // Site settings: single PUBLIC document 'global'. Never put private
+    // configuration here. A new public field needs a reviewed rules change.
+    match /siteSettings/{settingId} {
+      allow get: if settingId == 'global';
+      allow list: if false;
+      allow create, update: if hasPerm('manageSettings')
+        && settingId == 'global'
+        && request.resource.data.keys().hasOnly(['maintenanceMode', 'updatedAt', 'updatedBy'])
+        && (!('maintenanceMode' in request.resource.data)
+            || request.resource.data.maintenanceMode is bool)
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedBy == request.auth.uid;
+      allow delete: if isSuperAdmin();
+    }
+
+    // ===============================================================
+    // 7. Team and guild listings (moderated), applications, members
+    // Listing IDs are chosen by the client, so deletion must never free an ID
+    // (see listingTombstones). The per-user listing limit is an UNRESOLVED owner
+    // decision; these rules do not cap it and assume no number.
+    // ===============================================================
+    function isListing(coll) {
+      return coll in ['teams', 'guilds'];
+    }
+
+    function modPerm(coll) {
+      return coll == 'teams' ? 'moderateTeams' : 'moderateGuilds';
+    }
+
+    function listingPath(coll, id) {
+      return /databases/$(database)/documents/$(coll)/$(id);
+    }
+
+    function isLeader(coll, id) {
+      return signedIn() && get(listingPath(coll, id)).data.leaderUid == request.auth.uid;
+    }
+
+    function appCollOf(listColl) {
+      return listColl == 'teams' ? 'teamApplications' : 'guildApplications';
+    }
+
+    function appPath(listColl, tid, uid) {
+      return /databases/$(database)/documents/$(appCollOf(listColl))/$(tid + '_' + uid);
+    }
+
+    function stillAccepted(listColl, tid, uid) {
+      return existsAfter(appPath(listColl, tid, uid))
+        && getAfter(appPath(listColl, tid, uid)).data.status == 'accepted';
+    }
+
+    function tombstonePath(coll, id) {
+      return /databases/$(database)/documents/listingTombstones/$(coll + '_' + id);
+    }
+
+    function acceptedApp(listColl, tid, uid) {
+      return getAfter(/databases/$(database)/documents/$(appCollOf(listColl))/$(tid + '_' + uid))
+               .data.status == 'accepted';
+    }
+
+    function teamBody(d) {
+      return d.keys().hasOnly(['name', 'leaderUid', 'requirements', 'preferredMode',
+                               'playstyle', 'language', 'playingTimes', 'playerExperience',
+                               'recruitmentOpen', 'status', 'createdAt', 'updatedAt',
+                               'reviewedBy', 'reviewedAt', 'reviewedRevision', 'logId'])
+        && d.keys().hasAll(['name', 'leaderUid', 'recruitmentOpen', 'status',
+                            'createdAt', 'updatedAt'])
+        && isStr(d.name, 1, 60)
+        && optStr(d, 'requirements', 500)
+        && optStr(d, 'preferredMode', 40)
+        && optStr(d, 'playstyle', 100)
+        && optStr(d, 'language', 40)
+        && optStr(d, 'playingTimes', 120)
+        && optStr(d, 'playerExperience', 200)
+        && d.recruitmentOpen is bool;
+    }
+
+    function guildBody(d) {
+      return d.keys().hasOnly(['name', 'leaderUid', 'logo', 'description', 'level', 'rules',
+                               'recruitmentOpen', 'status', 'verified', 'rank',
+                               'createdAt', 'updatedAt', 'reviewedBy', 'reviewedAt',
+                               'reviewedRevision', 'logId'])
+        && d.keys().hasAll(['name', 'leaderUid', 'recruitmentOpen', 'status',
+                            'createdAt', 'updatedAt'])
+        && isStr(d.name, 1, 60)
+        && imageRefOrAbsent(d, 'logo')
+        && optStr(d, 'description', 1000)
+        && (!('level' in d) || (d.level is int && d.level >= 1))
+        && optStr(d, 'rules', 2000)
+        && d.recruitmentOpen is bool
+        && (!('verified' in d) || d.verified is bool)
+        && (!('rank' in d) || d.rank == null || (d.rank is int && d.rank >= 1));
+    }
+
+    function listingBody(coll, d) {
+      return coll == 'teams' ? teamBody(d) : guildBody(d);
+    }
+
+    // Fields only staff may set.
+    function staffOnlyFields() {
+      return ['verified', 'rank', 'reviewedBy', 'reviewedAt', 'reviewedRevision', 'logId'];
+    }
+
+    // SUBSTANTIVE = public content. Everything else a leader can change
+    // (recruitmentOpen, closing, updatedAt) is operational.
+    function substantiveFields() {
+      return ['name', 'logo', 'description', 'level', 'rules', 'requirements',
+              'preferredMode', 'playstyle', 'language', 'playingTimes', 'playerExperience'];
+    }
+
+    // A substantive edit must drop verification and rank in the same write; any
+    // other edit must leave them exactly as they were.
+    function leaderTrustOk() {
+      return changedKeys().hasAny(substantiveFields())
+        ? (request.resource.data.get('verified', false) == false
+           && request.resource.data.get('rank', null) == null)
+        : !changedKeys().hasAny(['verified', 'rank']);
+    }
+
+    // Publishing or verifying must name the revision the moderator reviewed, so
+    // content changed after they read it cannot slip through.
+    function reviewedCurrent() {
+      return ((!('status' in changedKeys()) || request.resource.data.status != 'published')
+              && (request.resource.data.get('verified', false) != true
+                  || resource.data.get('verified', false) == true))
+        || request.resource.data.reviewedRevision == resource.data.updatedAt;
+    }
+
+    match /{coll}/{id} {
+      allow get, list: if isListing(coll)
+        && (resource.data.status == 'published'
+            || resource.data.leaderUid == request.auth.uid
+            || hasPerm(modPerm(coll)));
+
+      // The leader creates a listing; it always starts as 'pending'. An ID that
+      // was ever deleted can never be used again.
+      allow create: if isListing(coll) && notBlocked()
+        && !exists(tombstonePath(coll, id))
+        && request.resource.data.leaderUid == request.auth.uid
+        && listingBody(coll, request.resource.data)
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && !request.resource.data.keys().hasAny(staffOnlyFields());
+
+      // Leader edits. Content edits send the listing back to 'pending'; the leader
+      // may toggle recruiting or close it without a new review. The leader can never
+      // publish, change the leader, or gain verification or rank.
+      allow update: if isListing(coll) && notBlocked()
+        && resource.data.leaderUid == request.auth.uid
+        && request.resource.data.leaderUid == resource.data.leaderUid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && !changedKeys().hasAny(['reviewedBy', 'reviewedAt', 'reviewedRevision', 'logId'])
+        && (
+          (changedKeys().hasOnly(['recruitmentOpen', 'updatedAt'])
+              && request.resource.data.recruitmentOpen is bool)
+          || (request.resource.data.status == 'closed'
+              && changedKeys().hasOnly(['status', 'updatedAt']))
+          || (request.resource.data.status == 'pending'
+              && leaderTrustOk()
+              && listingBody(coll, request.resource.data))
+        );
+
+      // Moderators: review, take down, verify and rank. Nothing else, never on
+      // their own listing, and always with an audit log. Closing or rejecting
+      // does not require the stored content to be valid.
+      allow update: if isListing(coll) && hasPerm(modPerm(coll))
+        && (resource.data.leaderUid != request.auth.uid || isSuperAdmin())
+        && changedKeys().hasOnly(['status', 'reviewedBy', 'reviewedAt', 'updatedAt',
+                                  'verified', 'rank', 'reviewedRevision', 'logId'])
+        && request.resource.data.status in ['pending', 'published', 'rejected', 'closed']
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.reviewedBy == request.auth.uid
+        && request.resource.data.reviewedAt == request.time
+        && reviewedCurrent()
+        && (listingBody(coll, request.resource.data)
+            || (request.resource.data.status in ['rejected', 'closed']
+                && !changedKeys().hasAny(['verified', 'rank'])))
+        && pairedLog(coll + '/' + id);
+
+      // Leaders close; only a Super Admin deletes, and only with a tombstone.
+      allow delete: if isListing(coll) && isSuperAdmin()
+        && existsAfter(tombstonePath(coll, id));
+    }
+
+    // Permanent markers for deleted listing IDs. Before deleting a listing in the
+    // Firebase Console, create its tombstone first (see README).
+    match /listingTombstones/{tombId} {
+      allow get, list: if isStaff();
+      allow create: if isSuperAdmin()
+        && request.resource.data.keys().hasOnly(['coll', 'listingId', 'deletedBy', 'deletedAt', 'logId'])
+        && request.resource.data.keys().hasAll(['coll', 'listingId', 'deletedBy', 'deletedAt', 'logId'])
+        && request.resource.data.coll in ['teams', 'guilds']
+        && tombId == request.resource.data.coll + '_' + request.resource.data.listingId
+        && request.resource.data.deletedBy == request.auth.uid
+        && request.resource.data.deletedAt == request.time
+        && exists(listingPath(request.resource.data.coll, request.resource.data.listingId))
+        && !existsAfter(listingPath(request.resource.data.coll, request.resource.data.listingId))
+        && pairedLog(request.resource.data.coll + '/' + request.resource.data.listingId);
+      allow update, delete: if false;
+    }
+
+    // Members roster. Created only for an accepted application.
+    // Ordinary members cannot list the roster.
+    match /{coll}/{id}/members/{memberUid} {
+      allow get: if isListing(coll)
+        && (isOwner(memberUid) || isLeader(coll, id) || hasPerm(modPerm(coll))
+            || exists(/databases/$(database)/documents/publicProfiles/$(memberUid)));
+      allow list: if isListing(coll)
+        && (isLeader(coll, id) || hasPerm(modPerm(coll)));
+
+      allow create: if isListing(coll) && notBlocked()
+        && (isLeader(coll, id) || hasPerm(modPerm(coll)))
+        && request.resource.data.keys().hasOnly(['uid', 'role', 'joinedAt'])
+        && request.resource.data.keys().hasAll(['uid', 'role', 'joinedAt'])
+        && request.resource.data.uid == memberUid
+        && request.resource.data.role == 'member'
+        && request.resource.data.joinedAt == request.time
+        && acceptedApp(coll, id, memberUid)
+        && existsAfter(mirrorPath(coll, id, memberUid));
+
+      allow update: if false;
+      allow delete: if isListing(coll)
+        && (isOwner(memberUid)
+            || (notBlocked() && (isLeader(coll, id) || hasPerm(modPerm(coll)))))
+        && !stillAccepted(coll, id, memberUid);
+    }
+
+    // There is deliberately NO announcements, messages, comments or chat
+    // subcollection under teams or guilds: communication is APPLICATIONS ONLY.
+    // Any such path matches nothing above and stays denied for everyone.
+
+    // ---------------------------------------------------------------
+    // Applications: team applications, guild applications and tournament
+    // registrations share one shape. Doc ID = targetId + '_' + applicantUid, so
+    // one record per person per target. Statuses:
+    // pending -> accepted | rejected (leader / permitted staff), pending -> cancelled
+    // (applicant), accepted -> ended (teams and guilds: left or removed; the cycle
+    // is copied to history/) -> pending (the applicant applies again). Free-text messages are deliberately NOT supported.
+    // ---------------------------------------------------------------
+    function isApplicationColl(c) {
+      return c in ['teamApplications', 'guildApplications', 'tournamentRegistrations'];
+    }
+
+    function targetColl(c) {
+      return c == 'teamApplications' ? 'teams'
+           : c == 'guildApplications' ? 'guilds'
+           : 'tournaments';
+    }
+
+    function appStaffPerm(c) {
+      return c == 'teamApplications' ? 'moderateTeams'
+           : c == 'guildApplications' ? 'moderateGuilds'
+           : 'manageTournaments';
+    }
+
+    function historyPath(c, appId, decidedAt) {
+      return /databases/$(database)/documents/$(c)/$(appId)/history/$(string(decidedAt.toMillis()));
+    }
+
+    function validNewApp(c, appId) {
+      return isApplicationColl(c)
+        && request.resource.data.keys().hasOnly(['applicantUid', 'targetId', 'status',
+                                                 'submittedAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['applicantUid', 'targetId', 'status',
+                                                'submittedAt', 'updatedAt'])
+        && request.resource.data.applicantUid == request.auth.uid
+        && isStr(request.resource.data.targetId, 1, 128)
+        && appId == request.resource.data.targetId + '_' + request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.submittedAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && targetOpen(c, request.resource.data.targetId);
+    }
+
+    // The target must be published and currently accepting applications.
+    function targetOpen(c, tid) {
+      return get(listingPath(targetColl(c), tid)).data.status == 'published'
+        && (c == 'tournamentRegistrations'
+            ? get(listingPath('tournaments', tid)).data.get('registrationOpen', false) == true
+            : get(listingPath(targetColl(c), tid)).data.get('recruitmentOpen', false) == true
+              && get(listingPath(targetColl(c), tid)).data.leaderUid != request.auth.uid);
+    }
+
+    function canDecide(c, tid) {
+      return hasPerm(appStaffPerm(c))
+        || (c != 'tournamentRegistrations' && isLeader(targetColl(c), tid));
+    }
+
+    match /{coll}/{appId} {
+      allow get, list: if isApplicationColl(coll) && signedIn()
+        && (resource.data.applicantUid == request.auth.uid
+            || canDecide(coll, resource.data.targetId));
+
+      allow create: if isApplicationColl(coll) && notBlocked()
+        && validNewApp(coll, appId);
+
+      // Apply again after membership ended: replaces the whole document; the
+      // earlier cycle is already preserved in history/.
+      allow update: if (coll == 'teamApplications' || coll == 'guildApplications')
+        && resource.data.status == 'ended'
+        && notBlocked()
+        && validNewApp(coll, appId);
+
+      // End an accepted application. The member (left), leader or moderator
+      // (removed). The roster entry and mirror must be gone after the batch.
+      allow update: if (coll == 'teamApplications' || coll == 'guildApplications')
+        && resource.data.status == 'accepted'
+        && request.resource.data.status == 'ended'
+        && (isOwner(resource.data.applicantUid)
+            || (notBlocked() && canDecide(coll, resource.data.targetId)))
+        && changedKeys().hasOnly(['status', 'updatedAt', 'endedBy', 'endedAt'])
+        && request.resource.data.endedBy == request.auth.uid
+        && request.resource.data.endedAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && !existsAfter(memberPath(targetColl(coll), resource.data.targetId, resource.data.applicantUid))
+        && !existsAfter(mirrorPath(targetColl(coll), resource.data.targetId, resource.data.applicantUid))
+        && existsAfter(historyPath(coll, appId, resource.data.decidedAt));
+
+      // Applicant cancels their own pending application.
+      allow update: if isApplicationColl(coll)
+        && isOwner(resource.data.applicantUid)
+        && resource.data.status == 'pending'
+        && request.resource.data.status == 'cancelled'
+        && changedKeys().hasOnly(['status', 'updatedAt'])
+        && request.resource.data.updatedAt == request.time;
+
+      // Leader (teams, guilds) or permitted staff decides once; the decision
+      // notification must be created in the same batch.
+      allow update: if isApplicationColl(coll) && notBlocked()
+        && canDecide(coll, resource.data.targetId)
+        && resource.data.status == 'pending'
+        && (resource.data.applicantUid != request.auth.uid || isSuperAdmin())
+        && request.resource.data.status in ['accepted', 'rejected']
+        && changedKeys().hasOnly(['status', 'updatedAt', 'decidedBy', 'decidedAt'])
+        && request.resource.data.decidedBy == request.auth.uid
+        && request.resource.data.decidedAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && freshNotice(resource.data.applicantUid, coll + '_' + appId,
+                       request.resource.data.status);
+
+      // Only a cancelled application can be removed by its applicant (re-apply).
+      // The policy for rejected applications is UNRESOLVED.
+      allow delete: if isApplicationColl(coll)
+        && ((isOwner(resource.data.applicantUid) && resource.data.status == 'cancelled')
+            || (isSuperAdmin()
+                && !exists(memberPath(targetColl(coll), resource.data.targetId,
+                                      resource.data.applicantUid))));
+    }
+
+    // Immutable record of each finished membership. One per cycle: the ID is the
+    // decision time in milliseconds.
+    match /{coll}/{appId}/history/{historyId} {
+      allow get, list: if isApplicationColl(coll) && signedIn()
+        && (resource.data.applicantUid == request.auth.uid
+            || canDecide(coll, resource.data.targetId));
+
+      allow create: if (coll == 'teamApplications' || coll == 'guildApplications')
+        && signedIn()
+        && get(decisionSource(coll, appId)).data.status == 'accepted'
+        && getAfter(decisionSource(coll, appId)).data.status == 'ended'
+        && historyId == string(get(decisionSource(coll, appId)).data.decidedAt.toMillis())
+        && request.resource.data.keys().hasOnly(['applicantUid', 'targetId', 'submittedAt',
+              'decidedBy', 'decidedAt', 'endedBy', 'endedAt'])
+        && request.resource.data.applicantUid == get(decisionSource(coll, appId)).data.applicantUid
+        && request.resource.data.targetId == get(decisionSource(coll, appId)).data.targetId
+        && request.resource.data.submittedAt == get(decisionSource(coll, appId)).data.submittedAt
+        && request.resource.data.decidedBy == get(decisionSource(coll, appId)).data.decidedBy
+        && request.resource.data.decidedAt == get(decisionSource(coll, appId)).data.decidedAt
+        && request.resource.data.endedBy == request.auth.uid
+        && request.resource.data.endedAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    // ===============================================================
+    // 8. Reports
+    // ===============================================================
+    match /reports/{reportId} {
+      allow get, list: if (signedIn() && resource.data.reporterUid == request.auth.uid)
+        || hasPerm('handleReports');
+
+      allow create: if signedIn() && notBlocked()
+        && request.resource.data.keys().hasOnly(['reporterUid', 'targetType', 'targetId',
+                                                 'reasonCode', 'details', 'status', 'createdAt'])
+        && request.resource.data.keys().hasAll(['reporterUid', 'targetType', 'targetId',
+                                                'reasonCode', 'status', 'createdAt'])
+        && request.resource.data.reporterUid == request.auth.uid
+        && request.resource.data.targetType in ['team', 'guild', 'card', 'cardSubmission',
+                                                'profile', 'news', 'tournament']
+        && isStr(request.resource.data.targetId, 1, 128)
+        && isStr(request.resource.data.reasonCode, 1, 40)
+        && optStr(request.resource.data, 'details', 500)
+        && request.resource.data.status == 'open'
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if hasPerm('handleReports')
+        && changedKeys().hasOnly(['status', 'handledBy', 'handledAt'])
+        && request.resource.data.status in ['open', 'reviewing', 'resolved', 'dismissed']
+        && request.resource.data.handledBy == request.auth.uid
+        && request.resource.data.handledAt == request.time;
+
+      allow delete: if isSuperAdmin();
+    }
+  }
+}

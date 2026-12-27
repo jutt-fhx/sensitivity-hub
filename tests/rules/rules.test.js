@@ -7,14 +7,15 @@
 // ADMIN MANAGEMENT IS CONSOLE-ONLY: every client write to admins/{uid} must be
 // denied. Tests that need a changed admin document simulate a Console edit.
 //
-// STATUS: written but NOT YET RUN by the author (the emulator could not be
-// downloaded in the authoring environment). Treat every test as unverified until
-// `npm test` prints real results on a machine or CI runner that can run it.
+// Revision 4.4 changed some earlier assertions to match owner-approved policy and
+// added regression tests at the end. Where, and with what results:
+// REVISION-4.4-REPORT.md.
 import { readFileSync } from 'node:fs';
-import { after, before, beforeEach, describe, test } from 'node:test';
+import { after, afterEach, before, beforeEach, describe, test } from 'node:test';
 import { assertFails, assertSucceeds, initializeTestEnvironment } from '@firebase/rules-unit-testing';
 import {
   collection,
+  deleteField,
   deleteDoc,
   doc,
   getDoc,
@@ -58,9 +59,13 @@ const PERMISSIONS = [
 ];
 
 let env;
+let seedNow; // timestamp used by the last seed()
+let logSeq = 0;
 
-const dbOf = (uid) => env.authenticatedContext(uid).firestore();
-const anon = () => env.unauthenticatedContext().firestore();
+const clients = []; // every client opened by the current test
+const track = (db) => { clients.push(db); return db; };
+const dbOf = (uid) => track(env.authenticatedContext(uid).firestore());
+const anon = () => track(env.unauthenticatedContext().firestore());
 const ok = (p) => assertSucceeds(p);
 const no = (p) => assertFails(p);
 const T = () => serverTimestamp();
@@ -116,6 +121,7 @@ async function seed() {
   await env.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
     const now = new Date();
+    seedNow = now;
     const put = (path, data) => setDoc(doc(db, ...path.split('/')), data);
 
     await put(`admins/${SUPER}`, { role: 'superAdmin', createdAt: now });
@@ -238,11 +244,57 @@ async function decide({ actor, coll, id, applicant, status = 'accepted', notif =
   return b.commit();
 }
 
+// A moderator write: reviewer stamps, the reviewed revision and the audit log.
+function moderate(actor, coll, id, data, { rev = seedNow, log = true, omit = [] } = {}) {
+  const db = dbOf(actor);
+  const logId = `mod${++logSeq}`;
+  const payload = { reviewedBy: actor, reviewedAt: T(), updatedAt: T(), logId, ...data };
+  if (rev !== null) payload.reviewedRevision = rev;
+  for (const k of omit) delete payload[k];
+  const b = writeBatch(db);
+  b.update(doc(db, coll, id), payload);
+  if (log) b.set(doc(db, 'adminLogs', logId), logDoc(actor, `${coll}/${id}`, 'listing.moderate'));
+  return b.commit();
+}
+
+async function readRaw(...path) {
+  let data;
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    data = (await getDoc(doc(ctx.firestore(), ...path))).data();
+  });
+  return data;
+}
+
+// Ends an accepted membership: application, history record, roster and mirror.
+async function endMembership(actor, applicant, opts = {}) {
+  const {
+    listing = 'teams', target = 'teamPub', history = true, roster = true, mirror = true, historyOver = {},
+  } = opts;
+  const coll = listing === 'teams' ? 'teamApplications' : 'guildApplications';
+  const appId = `${target}_${applicant}`;
+  const app = await readRaw(coll, appId);
+  const db = dbOf(actor);
+  const b = writeBatch(db);
+  b.update(doc(db, coll, appId), { status: 'ended', endedBy: actor, endedAt: T(), updatedAt: T() });
+  if (history) {
+    b.set(doc(db, coll, appId, 'history', String(app.decidedAt.toMillis())), {
+      applicantUid: applicant, targetId: target, submittedAt: app.submittedAt, decidedBy: app.decidedBy,
+      decidedAt: app.decidedAt, endedBy: actor, endedAt: T(), ...historyOver,
+    });
+  }
+  if (roster) b.delete(doc(db, listing, target, 'members', applicant));
+  if (mirror) b.delete(doc(db, 'users', applicant, 'memberships', `${listing}_${target}`));
+  return b.commit();
+}
+
 // ---------- environment ----------
 before(async () => {
   env = await initializeTestEnvironment({ projectId: 'demo-ffhub', firestore: { rules: RULES } });
 });
 after(async () => { await env?.cleanup(); });
+// Release the clients each test opens. Otherwise idle streams pile up and later
+// requests can stall past the SDK's 10 second timeout.
+afterEach(async () => { await Promise.all(clients.splice(0).map((db) => db.terminate())); });
 beforeEach(async () => {
   await env.clearFirestore();
   await seed();
@@ -466,13 +518,20 @@ describe('admin permission boundaries', () => {
 // =====================================================================
 describe('admin activity logs: adminLogs/{id}', () => {
   const log = (actor, over = {}) => ({ actorUid: actor, action: 'card.update', targetPath: 'sensitivityCards/cardPub', createdAt: T(), ...over });
-  test('active admin creates a log for themselves', () => ok(setDoc(doc(dbOf(ADM_CARDS), 'adminLogs', 'l1'), log(ADM_CARDS))));
-  test('Super Admin creates a log', () => ok(setDoc(doc(dbOf(SUPER), 'adminLogs', 'l1'), log(SUPER))));
+  const withWrite = (actor, over = {}) => {
+    const db = dbOf(actor);
+    const b = writeBatch(db);
+    b.update(doc(db, 'sensitivityCards', 'cardPub'), { updatedBy: actor, updatedAt: T() });
+    b.set(doc(db, 'adminLogs', 'l1'), log(actor, over));
+    return b.commit();
+  };
+  test('active admin creates a log for themselves', () => ok(withWrite(ADM_CARDS)));
+  test('Super Admin creates a log', () => ok(withWrite(SUPER)));
   test('ordinary user cannot create a log', () => no(setDoc(doc(dbOf(ALICE), 'adminLogs', 'l1'), log(ALICE))));
   test('inactive admin cannot create a log', () => no(setDoc(doc(dbOf(ADM_OFF), 'adminLogs', 'l1'), log(ADM_OFF))));
-  test('actorUid must be the caller', () => no(setDoc(doc(dbOf(ADM_CARDS), 'adminLogs', 'l1'), log(SUPER))));
-  test('createdAt must be the server time', () => no(setDoc(doc(dbOf(ADM_CARDS), 'adminLogs', 'l1'), log(ADM_CARDS, { createdAt: new Date('2020-01-01') }))));
-  test('extra fields are denied', () => no(setDoc(doc(dbOf(ADM_CARDS), 'adminLogs', 'l1'), log(ADM_CARDS, { note: 'x' }))));
+  test('actorUid must be the caller', () => no(withWrite(ADM_CARDS, { actorUid: SUPER })));
+  test('createdAt must be the server time', () => no(withWrite(ADM_CARDS, { createdAt: new Date('2020-01-01') })));
+  test('extra fields are denied', () => no(withWrite(ADM_CARDS, { note: 'x' })));
   test('logs are immutable and undeletable, even for the Super Admin', async () => {
     await no(updateDoc(doc(dbOf(SUPER), 'adminLogs', 'existingLog'), { action: 'tampered' }));
     await no(deleteDoc(doc(dbOf(SUPER), 'adminLogs', 'existingLog')));
@@ -890,9 +949,9 @@ describe('team applications: create, read, cancel, decide, ownership', () => {
       await ok(decide({ actor: BOB, coll: 'teamApplications', id: A(ALICE), applicant: ALICE }));
       await no(setDoc(doc(dbOf(BOB), 'teams', 'teamPub', 'members', ALICE), { uid: ALICE, role: 'leader', joinedAt: T() }));
     });
-    test('roster visibility: member, leader and staff; strangers cannot list', async () => {
+    test('roster visibility: member reads own entry; only leader and staff list', async () => {
       await ok(accept(BOB));
-      await ok(getDocs(collection(dbOf(ALICE), 'teams', 'teamPub', 'members')));
+      await no(getDocs(collection(dbOf(ALICE), 'teams', 'teamPub', 'members')));
       await ok(getDocs(collection(dbOf(BOB), 'teams', 'teamPub', 'members')));
       await ok(getDocs(collection(dbOf(ADM_TEAMS), 'teams', 'teamPub', 'members')));
       await no(getDocs(collection(dbOf(CAROL), 'teams', 'teamPub', 'members')));
@@ -905,12 +964,12 @@ describe('team applications: create, read, cancel, decide, ownership', () => {
     test('a member leaves by deleting their own entries; others cannot remove them', async () => {
       await ok(accept(BOB));
       await no(deleteDoc(doc(dbOf(CAROL), 'teams', 'teamPub', 'members', ALICE)));
-      await ok(deleteDoc(doc(dbOf(ALICE), 'teams', 'teamPub', 'members', ALICE)));
-      await ok(deleteDoc(doc(dbOf(ALICE), 'users', ALICE, 'memberships', 'teams_teamPub')));
+      await no(deleteDoc(doc(dbOf(ALICE), 'teams', 'teamPub', 'members', ALICE)));
+      await ok(endMembership(ALICE, ALICE));
     });
     test('the leader can remove a member', async () => {
       await ok(accept(BOB));
-      await ok(deleteDoc(doc(dbOf(BOB), 'teams', 'teamPub', 'members', ALICE)));
+      await ok(endMembership(BOB, ALICE));
     });
     test('roster entries cannot be edited', async () => {
       await ok(accept(BOB));
@@ -1022,31 +1081,31 @@ describe('team and guild listings (moderated)', () => {
     await no(updateDoc(doc(dbOf(ERIN), 'teams', 'teamPub'), { status: 'closed', updatedAt: T() }));
   });
   test('moderateTeams publishes and rejects with reviewer stamps', async () => {
-    await ok(updateDoc(doc(dbOf(ADM_TEAMS), 'teams', 'teamPending'), { status: 'published', reviewedBy: ADM_TEAMS, reviewedAt: T(), updatedAt: T() }));
-    await ok(updateDoc(doc(dbOf(ADM_TEAMS), 'teams', 'teamPub'), { status: 'rejected', reviewedBy: ADM_TEAMS, reviewedAt: T(), updatedAt: T() }));
+    await ok(moderate(ADM_TEAMS, 'teams', 'teamPending', { status: 'published' }));
+    await ok(moderate(ADM_TEAMS, 'teams', 'teamPub', { status: 'rejected' }));
   });
   test('a moderator must stamp themselves as reviewer and cannot edit content', async () => {
-    await no(updateDoc(doc(dbOf(ADM_TEAMS), 'teams', 'teamPending'), { status: 'published', updatedAt: T() }));
-    await no(updateDoc(doc(dbOf(ADM_TEAMS), 'teams', 'teamPending'), { status: 'published', reviewedBy: ERIN, reviewedAt: T(), updatedAt: T() }));
-    await no(updateDoc(doc(dbOf(ADM_TEAMS), 'teams', 'teamPub'), { name: 'Hijacked', updatedAt: T() }));
-    await no(updateDoc(doc(dbOf(ADM_TEAMS), 'teams', 'teamPub'), { leaderUid: ADM_TEAMS, updatedAt: T() }));
+    await no(moderate(ADM_TEAMS, 'teams', 'teamPending', { status: 'published' }, { omit: ['reviewedBy', 'reviewedAt'] }));
+    await no(moderate(ADM_TEAMS, 'teams', 'teamPending', { status: 'published', reviewedBy: ERIN }));
+    await no(moderate(ADM_TEAMS, 'teams', 'teamPub', { name: 'Hijacked' }));
+    await no(moderate(ADM_TEAMS, 'teams', 'teamPub', { leaderUid: ADM_TEAMS }));
   });
   test('moderators are scoped: moderateGuilds cannot touch teams and vice versa', async () => {
-    await no(updateDoc(doc(dbOf(ADM_GUILDS), 'teams', 'teamPending'), { status: 'published', reviewedBy: ADM_GUILDS, reviewedAt: T(), updatedAt: T() }));
-    await no(updateDoc(doc(dbOf(ADM_TEAMS), 'guilds', 'guildPub'), { verified: true, updatedAt: T() }));
-    await no(updateDoc(doc(dbOf(ADM_CARDS), 'teams', 'teamPending'), { status: 'published', reviewedBy: ADM_CARDS, reviewedAt: T(), updatedAt: T() }));
+    await no(moderate(ADM_GUILDS, 'teams', 'teamPending', { status: 'published' }));
+    await no(moderate(ADM_TEAMS, 'guilds', 'guildPub', { verified: true }));
+    await no(moderate(ADM_CARDS, 'teams', 'teamPending', { status: 'published' }));
   });
   test('moderateGuilds verifies and ranks a guild; rank >= 1', async () => {
-    await ok(updateDoc(doc(dbOf(ADM_GUILDS), 'guilds', 'guildPub'), { verified: true, rank: 1, updatedAt: T() }));
-    await no(updateDoc(doc(dbOf(ADM_GUILDS), 'guilds', 'guildPub'), { rank: 0, updatedAt: T() }));
+    await ok(moderate(ADM_GUILDS, 'guilds', 'guildPub', { verified: true, rank: 1 }));
+    await no(moderate(ADM_GUILDS, 'guilds', 'guildPub', { rank: 0 }, { rev: null }));
   });
   test('verified and rank do not exist on teams', () =>
-    no(updateDoc(doc(dbOf(ADM_TEAMS), 'teams', 'teamPub'), { verified: true, updatedAt: T() })));
-  test('delete: leader or Super Admin only', async () => {
+    no(moderate(ADM_TEAMS, 'teams', 'teamPub', { verified: true })));
+  test('delete: never the leader; Super Admin only, with a tombstone', async () => {
     await no(deleteDoc(doc(dbOf(CAROL), 'teams', 'teamPub')));
-    await no(deleteDoc(doc(dbOf(ADM_ALL), 'teams', 'teamPub')));
-    await ok(deleteDoc(doc(dbOf(BOB), 'teams', 'teamPending')));
-    await ok(deleteDoc(doc(dbOf(SUPER), 'teams', 'teamPub')));
+    await no(superDelete('teams', 'teamPub', ADM_ALL));
+    await no(deleteDoc(doc(dbOf(BOB), 'teams', 'teamPending')));
+    await ok(superDelete('teams', 'teamPub'));
   });
 
   describe('guild announcements are NOT supported (applications-only communication)', () => {
@@ -1225,16 +1284,18 @@ describe('sensitivity cards (ready-made cards; value range UNRESOLVED)', () => {
   });
 
   describe('version history: sensitivityCards/{id}/versions/{n}', () => {
-    const v = (over = {}) => ({ version: 1, snapshot: cardDoc(ADM_CARDS, {}, new Date()), createdAt: T(), createdBy: ADM_CARDS, ...over });
+    const v = (over = {}) => ({ version: 1, snapshot: cardDoc(ADM_CARDS, {}, seedNow), createdAt: T(), createdBy: ADM_CARDS, ...over });
     const VR = (db, id = 'v1') => doc(db, 'sensitivityCards', 'cardPub', 'versions', id);
     test('manageCards staff append a snapshot', () => ok(setDoc(VR(dbOf(ADM_CARDS)), v())));
-    test('snapshots keep the six-value rule', () => {
-      const s = scores(); delete s.freeLook;
-      return no(setDoc(VR(dbOf(ADM_CARDS)), v({ snapshot: cardDoc(ADM_CARDS, { sensitivity: s }, new Date()) })));
+    test('snapshots keep the six-value rule', async () => {
+      const six = scores(); delete six.freeLook;
+      await env.withSecurityRulesDisabled((ctx) =>
+        updateDoc(doc(ctx.firestore(), 'sensitivityCards', 'cardPub'), { sensitivity: six }));
+      await no(setDoc(VR(dbOf(ADM_CARDS)), v({ snapshot: cardDoc(ADM_CARDS, { sensitivity: six }, seedNow) })));
     });
     test('createdBy cannot be spoofed; version must be an integer >= 1', async () => {
       await no(setDoc(VR(dbOf(ADM_CARDS)), v({ createdBy: SUPER })));
-      await no(setDoc(VR(dbOf(ADM_CARDS)), v({ version: 0 })));
+      await no(setDoc(VR(dbOf(ADM_CARDS), 'v0'), v({ version: 0 })));
     });
     test('snapshots are immutable and undeletable, even for the Super Admin', async () => {
       await ok(setDoc(VR(dbOf(ADM_CARDS)), v()));
@@ -1247,7 +1308,7 @@ describe('sensitivity cards (ready-made cards; value range UNRESOLVED)', () => {
       await no(getDoc(VR(dbOf(ALICE))));
       await no(getDoc(VR(anon())));
       await no(getDoc(VR(dbOf(ADM_CONTENT))));
-      await no(setDoc(VR(dbOf(ADM_CONTENT), 'v2'), v()));
+      await no(setDoc(VR(dbOf(ADM_CONTENT), 'v2'), v({ version: 2, createdBy: ADM_CONTENT })));
     });
   });
 });
@@ -1291,5 +1352,665 @@ describe('curated content, tournaments, matches, events and settings', () => {
     await no(setDoc(doc(dbOf(ADM_MISC), 'siteSettings', 'other'), { maintenanceMode: true, updatedAt: T(), updatedBy: ADM_MISC }));
     await no(setDoc(doc(dbOf(ADM_CONTENT), 'siteSettings', 'global'), { maintenanceMode: true, updatedAt: T(), updatedBy: ADM_CONTENT }));
     await no(setDoc(doc(dbOf(ALICE), 'siteSettings', 'global'), { maintenanceMode: true, updatedAt: T(), updatedBy: ALICE }));
+  });
+});
+
+// =====================================================================
+// Revision 4.4: H1 (listing ID takeover) and H2 (moderator lock-out).
+// Written and run against the unchanged Revision 4.3 rules BEFORE any fix.
+// =====================================================================
+
+// A moderator takes a listing down. Tries the Revision 4.4 write (logged) and
+// then the Revision 4.3 write, so the same test is meaningful on both.
+async function takeDown(actor, coll, id, status = 'rejected') {
+  const db = dbOf(actor);
+  const review = { status, reviewedBy: actor, reviewedAt: T(), updatedAt: T() };
+  const logId = `takedown_${coll}_${id}`;
+  const b = writeBatch(db);
+  b.update(doc(db, coll, id), { ...review, logId });
+  b.set(doc(db, 'adminLogs', logId), logDoc(actor, `${coll}/${id}`, 'listing.moderate'));
+  try {
+    await b.commit();
+  } catch {
+    await updateDoc(doc(db, coll, id), review);
+  }
+}
+
+// Super Admin deletion with the Revision 4.4 tombstone and audit log.
+function superDelete(coll, id, actor = SUPER) {
+  const db = dbOf(actor);
+  const logId = `del_${coll}_${id}`;
+  const b = writeBatch(db);
+  b.delete(doc(db, coll, id));
+  b.set(doc(db, 'listingTombstones', `${coll}_${id}`), { coll, listingId: id, deletedBy: actor, deletedAt: T(), logId });
+  b.set(doc(db, 'adminLogs', logId), logDoc(actor, `${coll}/${id}`, 'listing.delete'));
+  return b.commit();
+}
+
+describe('H1: listing ID takeover', () => {
+  for (const [coll, id, make] of [['teams', 'teamPub', teamDoc], ['guilds', 'guildPub', guildDoc]]) {
+    const appColl = coll === 'teams' ? 'teamApplications' : 'guildApplications';
+
+    test(`H1 ${coll}: the leader cannot delete the listing`, () => no(deleteDoc(doc(dbOf(BOB), coll, id))));
+
+    test(`H1 ${coll}: nobody can take over the ID and decide the old applications`, async () => {
+      await seedApp(appColl, id, ALICE);
+      await deleteDoc(doc(dbOf(BOB), coll, id)).catch(() => {});
+      await no(setDoc(doc(dbOf(CAROL), coll, id), make(CAROL)));
+      await no(getDoc(doc(dbOf(CAROL), appColl, `${id}_${ALICE}`)));
+      await no(decide({ actor: CAROL, coll: appColl, id: `${id}_${ALICE}`, applicant: ALICE }));
+    });
+
+    test(`H1 ${coll}: a closed listing ID cannot be reused`, async () => {
+      await ok(updateDoc(doc(dbOf(BOB), coll, id), { status: 'closed', updatedAt: T() }));
+      await no(setDoc(doc(dbOf(CAROL), coll, id), make(CAROL)));
+      await no(deleteDoc(doc(dbOf(BOB), coll, id)));
+    });
+
+    test(`H1 ${coll}: Super Admin cannot delete without leaving a tombstone`, () =>
+      no(deleteDoc(doc(dbOf(SUPER), coll, id))));
+
+    test(`H1 ${coll}: after a Super Admin deletion the ID stays reserved`, async () => {
+      await ok(superDelete(coll, id));
+      await no(setDoc(doc(dbOf(CAROL), coll, id), make(CAROL)));
+      await no(setDoc(doc(dbOf(BOB), coll, id), make(BOB)));
+      await no(deleteDoc(doc(dbOf(SUPER), 'listingTombstones', `${coll}_${id}`)));
+    });
+  }
+});
+
+describe('H2: moderator lock-out', () => {
+  const set = (value) => updateDoc(doc(dbOf(BOB), 'teams', 'teamPub'), { recruitmentOpen: value, updatedAt: T() });
+
+  test('H2: the leader cannot store a non-boolean recruitmentOpen', async () => {
+    for (const bad of ['yes', 1, null, { open: true }, 'x'.repeat(5000)]) await no(set(bad));
+  });
+  test('H2: valid boolean toggles still work', async () => {
+    await ok(set(false));
+    await ok(set(true));
+  });
+  test('H2: a moderator can still take the listing down after a bad leader write', async () => {
+    await set('yes').catch(() => {});
+    await ok(takeDown(ADM_TEAMS, 'teams', 'teamPub'));
+  });
+  test('H2: a moderator and the Super Admin can close a listing that already holds bad data', async () => {
+    await env.withSecurityRulesDisabled((ctx) =>
+      updateDoc(doc(ctx.firestore(), 'teams', 'teamPub'), { recruitmentOpen: 'yes' }));
+    await ok(takeDown(ADM_TEAMS, 'teams', 'teamPub', 'closed'));
+    await env.withSecurityRulesDisabled((ctx) => updateDoc(doc(ctx.firestore(), 'teams', 'teamPub'), { status: 'published' }));
+    const db = dbOf(SUPER);
+    const b = writeBatch(db);
+    b.update(doc(db, 'teams', 'teamPub'), { status: 'closed', reviewedBy: SUPER, reviewedAt: T(), updatedAt: T(), logId: 'sa1' });
+    b.set(doc(db, 'adminLogs', 'sa1'), logDoc(SUPER, 'teams/teamPub', 'listing.moderate'));
+    await ok(b.commit().catch(() => updateDoc(doc(db, 'teams', 'teamPub'), { status: 'closed', reviewedBy: SUPER, reviewedAt: T(), updatedAt: T() })));
+  });
+});
+
+// =====================================================================
+// Revision 4.4 regression tests
+// =====================================================================
+const acceptAlice = () => decide({ actor: BOB, coll: 'teamApplications', id: `teamPub_${ALICE}`, applicant: ALICE, members: true, targetColl: 'teams', targetId: 'teamPub' });
+const joinedAlice = async () => {
+  await seedApp('teamApplications', 'teamPub', ALICE);
+  await acceptAlice();
+};
+const reapply = () => setDoc(doc(dbOf(ALICE), 'teamApplications', `teamPub_${ALICE}`), appDoc(ALICE, 'teamPub'));
+const rosterEntry = (actor) => {
+  const db = dbOf(actor);
+  const b = writeBatch(db);
+  b.set(doc(db, 'teams', 'teamPub', 'members', ALICE), { uid: ALICE, role: 'member', joinedAt: T() });
+  b.set(doc(db, 'users', ALICE, 'memberships', 'teams_teamPub'), { targetColl: 'teams', targetId: 'teamPub', joinedAt: T() });
+  return b.commit();
+};
+const put = (path, data) => env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore(), ...path.split('/')), data));
+const patch = (path, data) => env.withSecurityRulesDisabled((ctx) => updateDoc(doc(ctx.firestore(), ...path.split('/')), data));
+
+describe('4.4 membership ending and reapplication', () => {
+  beforeEach(joinedAlice);
+
+  test('member leaves: application ends, history kept, roster and mirror gone', async () => {
+    await ok(endMembership(ALICE, ALICE));
+    const app = await readRaw('teamApplications', `teamPub_${ALICE}`);
+    if (app.status !== 'ended' || app.endedBy !== ALICE) throw new Error('not ended');
+    if (await readRaw('teams', 'teamPub', 'members', ALICE)) throw new Error('roster remains');
+    const id = String(app.decidedAt.toMillis());
+    await ok(getDoc(doc(dbOf(ALICE), 'teamApplications', `teamPub_${ALICE}`, 'history', id)));
+    await ok(getDoc(doc(dbOf(BOB), 'teamApplications', `teamPub_${ALICE}`, 'history', id)));
+    await no(getDoc(doc(dbOf(CAROL), 'teamApplications', `teamPub_${ALICE}`, 'history', id)));
+  });
+  test('leader and moderator can remove; a stranger cannot', async () => {
+    await no(endMembership(CAROL, ALICE));
+    await no(endMembership(ERIN, ALICE));
+    await ok(endMembership(ADM_TEAMS, ALICE));
+  });
+  test('partial writes are refused: status and membership stay consistent', async () => {
+    await no(endMembership(ALICE, ALICE, { roster: false }));
+    await no(endMembership(ALICE, ALICE, { mirror: false }));
+    await no(endMembership(ALICE, ALICE, { history: false }));
+    await no(endMembership(ALICE, ALICE, { historyOver: { decidedBy: ALICE } }));
+    await no(deleteDoc(doc(dbOf(BOB), 'teams', 'teamPub', 'members', ALICE)));
+    await no(deleteDoc(doc(dbOf(ALICE), 'users', ALICE, 'memberships', 'teams_teamPub')));
+  });
+  test('an ended application cannot recreate membership', async () => {
+    await endMembership(BOB, ALICE);
+    await no(rosterEntry(BOB));
+    await no(updateDoc(doc(dbOf(BOB), 'teamApplications', `teamPub_${ALICE}`), { status: 'accepted', updatedAt: T() }));
+  });
+  test('reapply needs fresh approval, then a stale notification does not block it', async () => {
+    await endMembership(ALICE, ALICE);
+    await ok(reapply());
+    await no(rosterEntry(BOB));
+    await ok(acceptAlice());
+    await ok(endMembership(ALICE, ALICE));
+  });
+  test('reapply respects blocking and recruitment', async () => {
+    await endMembership(ALICE, ALICE);
+    await patch('teams/teamPub', { recruitmentOpen: false });
+    await no(reapply());
+    await patch('teams/teamPub', { recruitmentOpen: true });
+    await put(`userBlocks/${ALICE}`, { blocked: true });
+    await no(reapply());
+  });
+  test('history is immutable and the accepted application cannot be deleted', async () => {
+    await no(deleteDoc(doc(dbOf(SUPER), 'teamApplications', `teamPub_${ALICE}`)));
+    await endMembership(ALICE, ALICE);
+    const app = await readRaw('teamApplications', `teamPub_${ALICE}`);
+    const h = (u) => doc(dbOf(u), 'teamApplications', `teamPub_${ALICE}`, 'history', String(app.decidedAt.toMillis()));
+    await no(updateDoc(h(SUPER), { endedBy: BOB }));
+    await no(deleteDoc(h(SUPER)));
+  });
+  test('guild membership ends the same way', async () => {
+    await seedApp('guildApplications', 'guildPub', ALICE);
+    await ok(decide({ actor: BOB, coll: 'guildApplications', id: `guildPub_${ALICE}`, applicant: ALICE, members: true, targetColl: 'guilds', targetId: 'guildPub' }));
+    await ok(endMembership(BOB, ALICE, { listing: 'guilds', target: 'guildPub' }));
+  });
+  test('a member can still leave after the listing is deleted by the Super Admin', async () => {
+    await ok(superDelete('teams', 'teamPub'));
+    await ok(endMembership(ALICE, ALICE));
+  });
+  test('a blocked leader cannot manage the roster; the member can still leave', async () => {
+    await put(`userBlocks/${BOB}`, { blocked: true });
+    await no(endMembership(BOB, ALICE));
+    await ok(endMembership(ALICE, ALICE));
+  });
+  test('a blocked leader cannot add members', async () => {
+    await endMembership(ALICE, ALICE);
+    await seedApp('teamApplications', 'teamPub', ALICE, { status: 'accepted' });
+    await put(`userBlocks/${BOB}`, { blocked: true });
+    await no(rosterEntry(BOB));
+  });
+});
+
+describe('4.4 verification and ranking', () => {
+  const edit = (data) => updateDoc(doc(dbOf(BOB), 'guilds', 'guildPub'), { updatedAt: T(), ...data });
+  beforeEach(() => patch('guilds/guildPub', { verified: true, rank: 3 }));
+
+  test('every substantive field requires clearing verified and rank', async () => {
+    const changes = { name: 'New', logo: 'https://example.com/n.png', description: 'd', level: 9, rules: 'r' };
+    for (const [k, value] of Object.entries(changes)) {
+      await no(edit({ [k]: value, status: 'pending' }));
+      await no(edit({ [k]: value, status: 'pending', verified: false }));
+      await no(edit({ [k]: value, status: 'pending', rank: null }));
+    }
+    await ok(edit({ name: 'New', status: 'pending', verified: false, rank: null }));
+  });
+  test('operational changes keep verification and rank', async () => {
+    await ok(edit({ recruitmentOpen: false }));
+    await ok(edit({ status: 'closed' }));
+    await ok(edit({ status: 'pending' }));
+    const g = await readRaw('guilds', 'guildPub');
+    if (g.verified !== true || g.rank !== 3) throw new Error('trust lost');
+  });
+  test('a leader cannot grant or drop trust without a content edit', async () => {
+    await no(edit({ verified: false }));
+    await no(edit({ rank: 1, status: 'pending' }));
+  });
+  test('publishing and re-verifying need the revision that was reviewed', async () => {
+    await ok(edit({ name: 'Seen', status: 'pending', verified: false, rank: null }));
+    const seen = (await readRaw('guilds', 'guildPub')).updatedAt;
+    await ok(edit({ name: 'Swapped', status: 'pending' }));
+    await no(moderate(ADM_GUILDS, 'guilds', 'guildPub', { status: 'published' }, { rev: seen }));
+    await no(moderate(ADM_GUILDS, 'guilds', 'guildPub', { verified: true }, { rev: null }));
+    const now = (await readRaw('guilds', 'guildPub')).updatedAt;
+    await ok(moderate(ADM_GUILDS, 'guilds', 'guildPub', { status: 'published', verified: true }, { rev: now }));
+  });
+});
+
+describe('4.4 blocking deactivated administrators', () => {
+  test('a deactivated admin can be blocked and gains nothing', async () => {
+    await ok(blockWrite(ADM_BLOCK, ADM_OFF, true));
+    await no(setDoc(doc(dbOf(ADM_OFF), 'teams', 'x'), teamDoc(ADM_OFF)));
+    await no(updateDoc(doc(dbOf(ADM_OFF), 'admins', ADM_OFF), { active: true }));
+    await no(deleteDoc(doc(dbOf(ADM_OFF), 'userBlocks', ADM_OFF)));
+  });
+  test('owners and active admins stay protected', async () => {
+    for (const [i, u] of [SUPER, SUPER2, ADM_NONE, ADM_ALL, ADM_BLOCK].entries()) {
+      await no(blockWrite(ADM_BLOCK, u, true, { logId: `p${i}` }));
+    }
+  });
+  test('a reactivated admin who is still blocked can be unblocked', async () => {
+    await blockWrite(ADM_BLOCK, ADM_OFF, true);
+    await consoleEdit(ADM_OFF, { active: true });
+    await ok(blockWrite(SUPER, ADM_OFF, false, { logId: 'u1' }));
+  });
+});
+
+describe('4.4 self-approval', () => {
+  test('a reviewer cannot decide their own submission', async () => {
+    await put('cardSubmissions/own', { applicantUid: ADM_REVIEW, status: 'pending' });
+    await no(decide({ actor: ADM_REVIEW, coll: 'cardSubmissions', id: 'own', applicant: ADM_REVIEW, status: 'approved' }));
+  });
+  test('staff cannot accept their own application or registration', async () => {
+    await seedApp('teamApplications', 'teamPub', ADM_TEAMS);
+    await no(decide({ actor: ADM_TEAMS, coll: 'teamApplications', id: `teamPub_${ADM_TEAMS}`, applicant: ADM_TEAMS }));
+    await seedApp('tournamentRegistrations', 'tourPub', ADM_MISC);
+    await no(decide({ actor: ADM_MISC, coll: 'tournamentRegistrations', id: `tourPub_${ADM_MISC}`, applicant: ADM_MISC }));
+  });
+  test('a moderator cannot publish their own listing; a Super Admin can publish it', async () => {
+    await put('teams/mine', teamDoc(ADM_TEAMS, {}, seedNow));
+    await no(moderate(ADM_TEAMS, 'teams', 'mine', { status: 'published' }));
+    await ok(moderate(SUPER, 'teams', 'mine', { status: 'published' })); // another person's listing
+  });
+});
+
+describe('4.4 roster privacy', () => {
+  test('an ordinary member cannot list or read another private member', async () => {
+    await joinedAlice();
+    await put('teams/teamPub/members/' + CAROL, { uid: CAROL, role: 'member', joinedAt: seedNow });
+    const roster = (u) => collection(dbOf(u), 'teams', 'teamPub', 'members');
+    await no(getDocs(roster(ALICE)));
+    await no(getDocs(roster(CAROL)));
+    await no(getDocs(collection(anon(), 'teams', 'teamPub', 'members')));
+    await ok(getDocs(roster(BOB)));
+    await ok(getDocs(roster(ADM_TEAMS)));
+    await no(getDoc(doc(dbOf(ALICE), 'teams', 'teamPub', 'members', CAROL)));
+    await ok(getDoc(doc(dbOf(CAROL), 'teams', 'teamPub', 'members', CAROL)));
+    await ok(getDoc(doc(dbOf(CAROL), 'teams', 'teamPub', 'members', ALICE))); // ALICE opted into a public profile
+  });
+});
+
+describe('4.4 site settings', () => {
+  const save = (over) => setDoc(doc(dbOf(ADM_MISC), 'siteSettings', 'global'), { maintenanceMode: false, updatedAt: T(), updatedBy: ADM_MISC, ...over });
+  test('only the global document is public and nobody lists the collection', async () => {
+    await put('siteSettings/private', { secret: 'x' });
+    await ok(getDoc(doc(anon(), 'siteSettings', 'global')));
+    await no(getDoc(doc(anon(), 'siteSettings', 'private')));
+    await no(getDocs(collection(anon(), 'siteSettings')));
+    await no(getDocs(collection(dbOf(SUPER), 'siteSettings')));
+  });
+  test('only allowlisted, typed public fields are written', async () => {
+    await ok(save({}));
+    await no(save({ apiSecret: 'x' }));
+    await no(save({ maintenanceMode: 'yes' }));
+  });
+});
+
+describe('4.4 audit log integrity', () => {
+  const entry = (actor, action, targetPath) => setDoc(doc(dbOf(actor), 'adminLogs', `a${++logSeq}`), logDoc(actor, targetPath, action));
+  test('standalone entries are refused, even for the Super Admin', async () => {
+    await no(entry(ADM_CARDS, 'card.update', 'sensitivityCards/cardPub'));
+    await no(entry(SUPER, 'user.block', `userBlocks/${CAROL}`));
+    await no(entry(SUPER, 'listing.delete', 'teams/teamPub'));
+    await no(entry(SUPER, 'made.up', 'teams/teamPub'));
+  });
+  test('the action must match what the batch really does', async () => {
+    const write = (action, target) => {
+      const db = dbOf(ADM_CARDS);
+      const b = writeBatch(db);
+      b.update(doc(db, 'sensitivityCards', 'cardPub'), { updatedBy: ADM_CARDS, updatedAt: T() });
+      b.set(doc(db, 'adminLogs', `m${++logSeq}`), logDoc(ADM_CARDS, target, action));
+      return b.commit();
+    };
+    await no(write('card.delete', 'sensitivityCards/cardPub'));
+    await no(write('content.update', 'sensitivityCards/cardPub'));
+    await no(write('card.update', 'sensitivityCards/cardPub2'));
+    await ok(write('card.update', 'sensitivityCards/cardPub'));
+  });
+  test('a block logged as an unblock is refused', async () => {
+    const db = dbOf(ADM_BLOCK);
+    const b = writeBatch(db);
+    b.set(doc(db, 'userBlocks', CAROL), { blocked: true, updatedAt: T(), updatedBy: ADM_BLOCK, logId: 'w1' });
+    b.set(doc(db, 'adminLogs', 'w1'), logDoc(ADM_BLOCK, `userBlocks/${CAROL}`, 'user.unblock'));
+    await no(b.commit());
+  });
+  test('listing moderation and deletion without a log are refused', async () => {
+    await no(moderate(ADM_TEAMS, 'teams', 'teamPending', { status: 'published' }, { log: false }));
+    const db = dbOf(SUPER);
+    const b = writeBatch(db);
+    b.delete(doc(db, 'teams', 'teamPub'));
+    b.set(doc(db, 'listingTombstones', 'teams_teamPub'), { coll: 'teams', listingId: 'teamPub', deletedBy: SUPER, deletedAt: T(), logId: 'none' });
+    await no(b.commit());
+  });
+});
+
+describe('4.4 curated content (common guard-rails only; schemas UNAPPROVED)', () => {
+  test('registrationOpen is a boolean and belongs to tournaments only', async () => {
+    await no(setDoc(doc(dbOf(ADM_MISC), 'tournaments', 't1'), curatedDoc(ADM_MISC, { registrationOpen: 'yes' })));
+    await ok(setDoc(doc(dbOf(ADM_MISC), 'tournaments', 't1'), curatedDoc(ADM_MISC, { registrationOpen: true })));
+    await no(setDoc(doc(dbOf(ADM_CONTENT), 'news', 'n1'), curatedDoc(ADM_CONTENT, { registrationOpen: true })));
+  });
+  test('title, when present, is text', () =>
+    no(setDoc(doc(dbOf(ADM_CONTENT), 'news', 'n1'), curatedDoc(ADM_CONTENT, { title: 5 }))));
+});
+
+describe('4.4 version history integrity', () => {
+  const vref = (n) => doc(dbOf(ADM_CARDS), 'sensitivityCards', 'cardPub', 'versions', `v${n}`);
+  const snap = (n, snapshot) => ({ version: n, snapshot, createdAt: T(), createdBy: ADM_CARDS });
+  const card = () => cardDoc(ADM_CARDS, {}, seedNow);
+
+  test('a snapshot must equal the real card', () =>
+    no(setDoc(vref(1), snap(1, { ...card(), model: 'Invented' }))));
+  test('numbers are sequential, unique and match the ID', async () => {
+    await no(setDoc(vref(2), snap(2, card())));
+    await ok(setDoc(vref(1), snap(1, card())));
+    await no(setDoc(vref(1), snap(1, card())));
+    await no(setDoc(vref(9), snap(2, card())));
+    await ok(setDoc(vref(2), snap(2, card())));
+  });
+  test('a card change and its snapshot can be written together', async () => {
+    const db = dbOf(ADM_CARDS);
+    const t = T();
+    const next = cardDoc(ADM_CARDS, { model: 'Changed', createdAt: seedNow, updatedAt: t });
+    const b = writeBatch(db);
+    b.set(doc(db, 'sensitivityCards', 'cardPub'), next);
+    b.set(doc(db, 'sensitivityCards', 'cardPub', 'versions', 'v1'), snap(1, next));
+    await ok(b.commit());
+  });
+});
+
+describe('4.4 duplicate cards', () => {
+  test('users without manageCards cannot create a duplicate under any ID', async () => {
+    for (const [i, u] of [ALICE, ADM_CONTENT, ADM_OFF].entries()) {
+      await no(setDoc(doc(dbOf(u), 'sensitivityCards', `dup${i}`), cardDoc(u)));
+    }
+  });
+  test('OPEN, no approved card identity: the rules do not detect duplicates by staff', () =>
+    ok(setDoc(doc(dbOf(ADM_CARDS), 'sensitivityCards', 'dup'), cardDoc(ADM_CARDS))));
+});
+
+describe('4.4 unknown and nested collections stay closed', () => {
+  test('no read, create, update or delete, even for the Super Admin', async () => {
+    const paths = ['teams/teamPub/secrets/x', 'sensitivityCards/cardPub/notes/x', 'users/alice/private/x',
+      'news/newsPub/comments/x', 'teamApplications/a/messages/x', 'teams/teamPub/members/alice/extra/x', 'other/x'];
+    for (const path of paths) {
+      await put(path, { a: 1 });
+      for (const db of [anon(), dbOf(ALICE), dbOf(BOB), dbOf(SUPER)]) {
+        const ref = doc(db, ...path.split('/'));
+        await no(getDoc(ref));
+        await no(updateDoc(ref, { a: 2 }));
+        await no(deleteDoc(ref));
+        await no(setDoc(doc(db, ...path.replace(/x$/, 'y').split('/')), { a: 1 }));
+      }
+    }
+  });
+});
+
+describe('4.4 query compatibility', () => {
+  const q = (db, coll, field, value) => getDocs(query(collection(db, coll), where(field, '==', value)));
+  test('the filtered queries a client needs are allowed', async () => {
+    await seedApp('teamApplications', 'teamPub', ALICE);
+    await ok(q(anon(), 'guilds', 'status', 'published'));
+    await ok(q(dbOf(BOB), 'teams', 'leaderUid', BOB));
+    await ok(q(dbOf(ALICE), 'teamApplications', 'applicantUid', ALICE));
+    await ok(q(dbOf(BOB), 'teamApplications', 'targetId', 'teamPub'));
+    await ok(q(dbOf(ALICE), 'cardSubmissions', 'applicantUid', ALICE));
+    await ok(q(dbOf(ALICE), 'reports', 'reporterUid', ALICE));
+    await ok(q(anon(), 'news', 'status', 'published'));
+    await ok(getDocs(collection(dbOf(ALICE), 'users', ALICE, 'favorites')));
+    await ok(getDocs(collection(anon(), 'publicProfiles')));
+  });
+  test('unfiltered or foreign queries are refused', async () => {
+    await seedApp('teamApplications', 'teamPub', ALICE);
+    await no(getDocs(collection(anon(), 'teams')));
+    await no(getDocs(collection(dbOf(ALICE), 'teamApplications')));
+    await no(q(dbOf(ERIN), 'teamApplications', 'targetId', 'teamPub'));
+    await no(getDocs(collection(anon(), 'news')));
+  });
+});
+
+describe('4.4 staff IDs in public documents (OPEN, needs an owner decision)', () => {
+  test('current behaviour: a published card exposes the editing staff UID', async () => {
+    const d = (await getDoc(doc(anon(), 'sensitivityCards', 'cardPub'))).data();
+    if (d.updatedBy !== ADM_CARDS) throw new Error('behaviour changed: update the report');
+  });
+});
+
+// =====================================================================
+// Revision 4.4 final correction
+// =====================================================================
+describe('4.4c nobody approves their own submission, including a Super Admin', () => {
+  for (const [label, me] of [['original Super Admin', SUPER], ['additional Super Admin', SUPER2]]) {
+    test(`${label}: cannot approve or reject their own card submission`, async () => {
+      await put('cardSubmissions/own', { applicantUid: me, status: 'pending' });
+      for (const status of ['approved', 'rejected']) {
+        await no(decide({ actor: me, coll: 'cardSubmissions', id: 'own', applicant: me, status }));
+      }
+    });
+    for (const [coll, target] of [['teamApplications', 'teamPub'], ['guildApplications', 'guildPub'], ['tournamentRegistrations', 'tourPub']]) {
+      test(`${label}: cannot decide their own record in ${coll}`, async () => {
+        await seedApp(coll, target, me);
+        for (const status of ['accepted', 'rejected']) {
+          await no(decide({ actor: me, coll, id: `${target}_${me}`, applicant: me, status }));
+        }
+      });
+    }
+    test(`${label}: cannot publish their own team listing`, async () => {
+      await put('teams/own', teamDoc(me, {}, seedNow));
+      await no(moderate(me, 'teams', 'own', { status: 'published' }));
+    });
+    test(`${label}: cannot publish their own guild listing`, async () => {
+      await put('guilds/own', guildDoc(me, {}, seedNow));
+      await no(moderate(me, 'guilds', 'own', { status: 'published' }));
+    });
+    test(`${label}: cannot verify or rank their own guild`, async () => {
+      await put('guilds/own', guildDoc(me, { status: 'published' }, seedNow));
+      await no(moderate(me, 'guilds', 'own', { verified: true }));
+      await no(moderate(me, 'guilds', 'own', { rank: 1 }));
+    });
+  }
+  test('a Super Admin keeps full authority over other people\'s submissions', async () => {
+    await put('cardSubmissions/theirs', { applicantUid: SUPER, status: 'pending' });
+    await ok(decide({ actor: SUPER2, coll: 'cardSubmissions', id: 'theirs', applicant: SUPER, status: 'approved' }));
+    for (const [coll, target] of [['teamApplications', 'teamPub'], ['guildApplications', 'guildPub'], ['tournamentRegistrations', 'tourPub']]) {
+      await seedApp(coll, target, ALICE);
+      await ok(decide({ actor: SUPER, coll, id: `${target}_${ALICE}`, applicant: ALICE }));
+    }
+    await put('guilds/theirs', guildDoc(SUPER2, {}, seedNow));
+    await ok(moderate(SUPER, 'guilds', 'theirs', { status: 'published', verified: true, rank: 2 }));
+  });
+});
+
+describe('4.4c adding or removing optional substantive fields', () => {
+  const sample = {
+    teams: { requirements: 'r', preferredMode: 'BR', playstyle: 'p', language: 'en', playingTimes: 't', playerExperience: 'x' },
+    guilds: { logo: 'https://example.com/a.png', description: 'd', level: 3, rules: 'r' },
+  };
+  const ids = { teams: 'teamPub', guilds: 'guildPub' };
+  const edit = (coll, data) => updateDoc(doc(dbOf(BOB), coll, ids[coll]), { status: 'pending', updatedAt: T(), ...data });
+  const trusted = (coll, over = {}) => (coll === 'guilds' ? { verified: true, rank: 3, ...over } : over);
+  const cleared = (coll) => (coll === 'guilds' ? { verified: false, rank: null } : {});
+
+  for (const [coll, fields] of Object.entries(sample)) {
+    for (const [field, value] of Object.entries(fields)) {
+      test(`${coll}.${field}: adding it is a substantive edit`, async () => {
+        await patch(`${coll}/${ids[coll]}`, trusted(coll, { [field]: deleteField() }));
+        // cannot be slipped in as an operational change
+        await no(updateDoc(doc(dbOf(BOB), coll, ids[coll]), { [field]: value, updatedAt: T() }));
+        await no(updateDoc(doc(dbOf(BOB), coll, ids[coll]), { [field]: value, recruitmentOpen: false, updatedAt: T() }));
+        if (coll === 'guilds') await no(edit(coll, { [field]: value }));
+        await ok(edit(coll, { [field]: value, ...cleared(coll) }));
+      });
+      test(`${coll}.${field}: removing it is a substantive edit`, async () => {
+        await patch(`${coll}/${ids[coll]}`, trusted(coll, { [field]: value }));
+        await no(updateDoc(doc(dbOf(BOB), coll, ids[coll]), { [field]: deleteField(), updatedAt: T() }));
+        if (coll === 'guilds') await no(edit(coll, { [field]: deleteField() }));
+        await ok(edit(coll, { [field]: deleteField(), ...cleared(coll) }));
+      });
+    }
+  }
+  test('operational changes keep verification when optional fields are absent', async () => {
+    await patch('guilds/guildPub', { verified: true, rank: 3 });
+    await ok(updateDoc(doc(dbOf(BOB), 'guilds', 'guildPub'), { recruitmentOpen: false, updatedAt: T() }));
+    const g = await readRaw('guilds', 'guildPub');
+    if (g.verified !== true || g.rank !== 3) throw new Error('trust lost');
+  });
+});
+
+describe('4.4c reviewed revision', () => {
+  const stale = new Date('2020-01-01T00:00:00Z');
+  const pending = (over = {}) => put('guilds/rev', guildDoc(ALICE, over, seedNow));
+  const mod = (data, rev) => moderate(ADM_GUILDS, 'guilds', 'rev', data, { rev });
+
+  test('publish unverified with the correct revision', async () => {
+    await pending();
+    await ok(mod({ status: 'published' }, seedNow));
+  });
+  test('publish unverified with a stale revision is denied', async () => {
+    await pending();
+    await no(mod({ status: 'published' }, stale));
+  });
+  test('publish unverified without a revision is denied', async () => {
+    await pending();
+    await no(mod({ status: 'published' }, null));
+  });
+  test('a revision already stored on the document does not count as supplied', async () => {
+    await pending({ reviewedRevision: seedNow });
+    await no(mod({ status: 'published' }, null));
+  });
+  test('verify with a stale revision is denied', async () => {
+    await pending({ status: 'published' });
+    await no(mod({ verified: true }, stale));
+  });
+  test('verify with the correct revision', async () => {
+    await pending({ status: 'published' });
+    await ok(mod({ verified: true }, seedNow));
+  });
+  test('content changed after review cannot be published', async () => {
+    await pending();
+    await ok(updateDoc(doc(dbOf(ALICE), 'guilds', 'rev'), { name: 'Changed', status: 'pending', updatedAt: T() }));
+    await no(mod({ status: 'published' }, seedNow));
+  });
+});
+
+// =====================================================================
+// 4.4 review: CURRENT behaviour of OPEN items. A pass here means the gap
+// EXISTS. When one is fixed, its test must be turned into a denial.
+// =====================================================================
+const stamps = (u) => ({ updatedBy: u, updatedAt: T() });
+const created = (u) => ({ createdBy: u, createdAt: T(), ...stamps(u) });
+
+describe('open: duplicate cards', () => {
+  test('a user can file identical card submissions', async () => {
+    await ok(setDoc(doc(dbOf(CAROL), 'cardSubmissions', 'd1'), submissionDoc(CAROL)));
+    await ok(setDoc(doc(dbOf(CAROL), 'cardSubmissions', 'd2'), submissionDoc(CAROL)));
+  });
+});
+
+describe('open: deleted IDs can be reused outside listings', () => {
+  test('a recreated card inherits the old version history', async () => {
+    const v1 = (u) => doc(dbOf(u), 'sensitivityCards', 'cardPub', 'versions', 'v1');
+    await ok(setDoc(v1(ADM_CARDS), { version: 1, snapshot: cardDoc(ADM_CARDS, {}, seedNow), createdAt: T(), createdBy: ADM_CARDS }));
+    await ok(deleteDoc(doc(dbOf(SUPER), 'sensitivityCards', 'cardPub')));
+    await ok(setDoc(doc(dbOf(ADM_CARDS), 'sensitivityCards', 'cardPub'), cardDoc(ADM_CARDS, { model: 'Unrelated' })));
+    const old = await getDoc(v1(ADM_CARDS));
+    if (old.data().snapshot.model === 'Unrelated') throw new Error('unexpected');
+  });
+  test('a recreated tournament inherits the old registrations', async () => {
+    await seedApp('tournamentRegistrations', 'tourPub', ALICE, { status: 'accepted' });
+    await ok(deleteDoc(doc(dbOf(SUPER), 'tournaments', 'tourPub')));
+    await ok(setDoc(doc(dbOf(ADM_MISC), 'tournaments', 'tourPub'), curatedDoc(ADM_MISC)));
+    await ok(getDoc(doc(dbOf(ALICE), 'tournamentRegistrations', `tourPub_${ALICE}`)));
+  });
+  test('a recreated badge takes over the old awards', async () => {
+    await ok(setDoc(doc(dbOf(ADM_MISC), 'badgeAwards', `${BOB}_b1`), { uid: BOB, badgeId: 'b1', awardedBy: ADM_MISC, awardedAt: T() }));
+    await ok(deleteDoc(doc(dbOf(SUPER), 'badges', 'b1')));
+    await ok(setDoc(doc(dbOf(ADM_MISC), 'badges', 'b1'), { name: 'Different', ...created(ADM_MISC) }));
+    await ok(getDoc(doc(dbOf(BOB), 'badgeAwards', `${BOB}_b1`)));
+  });
+});
+
+describe('open: audit log completeness', () => {
+  const cardEdit = (logs) => {
+    const db = dbOf(ADM_CARDS);
+    const b = writeBatch(db);
+    b.update(doc(db, 'sensitivityCards', 'cardPub'), stamps(ADM_CARDS));
+    for (const id of logs) b.set(doc(db, 'adminLogs', id), logDoc(ADM_CARDS, 'sensitivityCards/cardPub', 'card.update'));
+    return b.commit();
+  };
+  test('a staff change needs no log', () => ok(cardEdit([])));
+  test('one change can be logged twice', () => ok(cardEdit(['dup1', 'dup2'])));
+  test('a profile takedown cannot be logged at all', async () => {
+    await ok(deleteDoc(doc(dbOf(ADM_ALL), 'publicProfiles', ALICE)));
+    await no(setDoc(doc(dbOf(ADM_ALL), 'adminLogs', 'p'), logDoc(ADM_ALL, `publicProfiles/${ALICE}`, 'profile.delete')));
+  });
+});
+
+describe('open: staff UIDs are publicly readable', () => {
+  const read = async (path, field, uid) => {
+    const d = (await getDoc(doc(anon(), ...path.split('/')))).data();
+    if (d[field] !== uid) throw new Error(`${path}.${field} not exposed`);
+  };
+  test('curated content, badges, settings, awards and listings', async () => {
+    await put('news/n', curatedDoc(ADM_CONTENT, {}, seedNow));
+    await put('badges/x', { name: 'X', createdBy: ADM_MISC });
+    await put('siteSettings/global', { updatedBy: ADM_MISC });
+    await put(`badgeAwards/${ALICE}_x`, { uid: ALICE, awardedBy: ADM_MISC });
+    await put('tournaments/tourPub/matches/m', { updatedBy: ADM_MISC });
+    await patch('teams/teamPub', { reviewedBy: ADM_TEAMS });
+    await read('news/n', 'createdBy', ADM_CONTENT);
+    await read('badges/x', 'createdBy', ADM_MISC);
+    await read('siteSettings/global', 'updatedBy', ADM_MISC);
+    await read(`badgeAwards/${ALICE}_x`, 'awardedBy', ADM_MISC);
+    await read('tournaments/tourPub/matches/m', 'updatedBy', ADM_MISC);
+    await read('teams/teamPub', 'reviewedBy', ADM_TEAMS);
+  });
+});
+
+describe('open: curated schemas', () => {
+  test('any extra field is accepted and becomes public', async () => {
+    await ok(setDoc(doc(dbOf(ADM_CONTENT), 'news', 'n'), { ...curatedDoc(ADM_CONTENT), internalNote: 'private' }));
+    await ok(getDoc(doc(anon(), 'news', 'n')));
+  });
+});
+
+describe('open: version history pairing', () => {
+  test('a card can change without a snapshot', () =>
+    ok(updateDoc(doc(dbOf(ADM_CARDS), 'sensitivityCards', 'cardPub'), { model: 'Silent change', ...stamps(ADM_CARDS) })));
+});
+
+describe('open: blocked accounts', () => {
+  test('a blocked leader can still read applications and the roster', async () => {
+    await seedApp('teamApplications', 'teamPub', ALICE);
+    await put(`userBlocks/${BOB}`, { blocked: true });
+    await ok(getDoc(doc(dbOf(BOB), 'teamApplications', `teamPub_${ALICE}`)));
+    await ok(getDocs(collection(dbOf(BOB), 'teams', 'teamPub', 'members')));
+  });
+  test('a blocked then reactivated admin keeps staff writes', async () => {
+    await put(`userBlocks/${ADM_CARDS}`, { blocked: true });
+    await ok(setDoc(doc(dbOf(ADM_CARDS), 'sensitivityCards', 'z'), cardDoc(ADM_CARDS)));
+  });
+});
+
+describe('open: staff acting on themselves', () => {
+  test('staff can award themselves a badge', () =>
+    ok(setDoc(doc(dbOf(ADM_MISC), 'badgeAwards', `${ADM_MISC}_b1`), { uid: ADM_MISC, badgeId: 'b1', awardedBy: ADM_MISC, awardedAt: T() })));
+  test('staff can resolve their own report', async () => {
+    await ok(setDoc(doc(dbOf(SUPER), 'reports', 'own'), reportDoc(SUPER)));
+    await ok(updateDoc(doc(dbOf(SUPER), 'reports', 'own'), { status: 'resolved', handledBy: SUPER, handledAt: T() }));
+  });
+  test('staff can dismiss a report about their own listing', async () => {
+    await put('teams/own', teamDoc(SUPER, {}, seedNow));
+    await ok(setDoc(doc(dbOf(CAROL), 'reports', 'r'), reportDoc(CAROL, { targetId: 'own' })));
+    await ok(updateDoc(doc(dbOf(SUPER), 'reports', 'r'), { status: 'dismissed', handledBy: SUPER, handledAt: T() }));
+  });
+});
+
+describe('open: spam and rate limits', () => {
+  test('one unverified account can create many listings and reports', async () => {
+    const db = track(env.authenticatedContext('spammer', { email: 'x@example.com', email_verified: false }).firestore());
+    for (let i = 0; i < 15; i++) {
+      await ok(setDoc(doc(db, 'teams', `spam${i}`), teamDoc('spammer')));
+      await ok(setDoc(doc(db, 'reports', `spam${i}`), reportDoc('spammer')));
+    }
   });
 });
