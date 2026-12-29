@@ -28,7 +28,9 @@ const placeholderGrid = (items, className = 'grid grid--3') =>
 
 function cardSection(kicker, title, kind) {
   const host = h('div');
-  loadInto(host, () => getSensitivityCards(kind), (items) => h('div', { class: 'grid grid--card' }, items.map(sensitivityCard)));
+  loadInto(host, () => getSensitivityCards(kind), (items) => (items.length
+    ? h('div', { class: 'grid grid--card' }, items.slice(0, 6).map(sensitivityCard))
+    : h('p', { class: 'notice' }, 'No cards here yet.')));
   return band({ kicker, title, action: { label: 'View all cards', href: href('/sensitivity-cards') } }, host);
 }
 
@@ -83,7 +85,7 @@ export function renderHome() {
         h('h1', { class: 'hero__title' }, 'Your Free Fire ', h('em', {}, 'community'), ' headquarters'),
         h('p', { class: 'hero__text' }, 'Ready-made sensitivity cards by device, plus teams, guilds, tournaments and news, all in one fast, clean hub.'),
         form,
-        h('p', { class: 'hero__hint' }, 'Sensitivity cards are being added. Content shown below is clearly labeled placeholder data.'),
+        h('p', { class: 'hero__hint' }, 'Sensitivity cards are being added. Sample content is labeled as placeholder.'),
       ),
     ),
     band({ kicker: 'Browse', title: 'Browse by device brand' }, brandHost),

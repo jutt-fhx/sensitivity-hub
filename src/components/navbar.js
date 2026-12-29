@@ -4,6 +4,8 @@ import { NAV_ITEMS, SITE_NAME } from '../data/navigation.js';
 import { getAuthState, logout, subscribeAuth } from '../services/auth.js';
 import { openAuthModal } from './authModal.js';
 import { showToast } from './toast.js';
+import { EMULATORS, getDb } from '../firebase/app.js';
+import { myModeration } from '../services/staff.js';
 
 const PRIMARY = NAV_ITEMS.filter((item) => item.primary);
 const MORE = NAV_ITEMS.filter((item) => !item.primary);
@@ -69,10 +71,19 @@ export function createNavbar(host) {
       });
       document.addEventListener('click', (event) => { if (!menuPanel.contains(event.target)) menuPanel.hidden = true; });
       authSlot.append(h('div', { class: 'dropdown' }, trigger, menuPanel));
+      if (EMULATORS) addModerationLink(menuPanel, profile.uid).catch(() => {});
     } else if (status === 'loading') {
       authSlot.append(h('span', { class: 'skeleton skeleton--pill', 'aria-label': 'Checking sign-in status' }));
     } else {
       authSlot.append(h('button', { class: 'btn btn--primary btn--sm', type: 'button', onClick: () => openAuthModal('login') }, 'Sign in'));
+    }
+  }
+
+  async function addModerationLink(panel, uid) {
+    const db = await getDb();
+    const fs = await import('firebase/firestore');
+    if ((await myModeration(db, fs, uid)).length) {
+      panel.lastElementChild.before(h('a', { class: 'dropdown__link', href: href('/moderation') }, icon('shield', 18), h('span', {}, 'Moderation')));
     }
   }
 

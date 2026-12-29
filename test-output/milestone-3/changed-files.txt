@@ -1,0 +1,8 @@
+MILESTONE-3.md
+src/services/membership.js
+test-output/milestone-3/build.txt
+test-output/milestone-3/emulator-standin-1.txt
+test-output/milestone-3/emulator-standin-2.txt
+test-output/milestone-3/unit.txt
+tests/rules/membership.test.js
+SHA256SUMS.txt

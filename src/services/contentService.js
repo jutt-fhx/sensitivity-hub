@@ -6,6 +6,8 @@ import {
   PLACEHOLDER_TEAMS,
   PLACEHOLDER_TOURNAMENTS,
 } from '../data/placeholders.js';
+import { getDb } from '../firebase/app.js';
+import { isUnavailable, selectCards, toCard, toEntry } from '../data/mapping.js';
 
 // Content access layer. Today every function returns clearly-marked placeholder
 // data. When Firestore is connected (with real security rules), only this file
@@ -14,11 +16,25 @@ import {
 
 const result = (items) => Promise.resolve({ items, isPlaceholder: true });
 
-export function getSensitivityCards(kind = 'featured') {
-  const cards = [...PLACEHOLDER_CARDS];
-  if (kind === 'latest') cards.reverse();
-  if (kind === 'popular') cards.push(cards.shift());
-  return result(cards.map((card) => ({ ...card, id: `${kind}-${card.id}` })));
+// Returns published documents, or null when the database is not available yet.
+// Reads at most 200 documents; paging is still to be built.
+export async function getPublished(name, map = toEntry) {
+  const db = await getDb();
+  if (!db) return null;
+  const { collection, getDocs, limit, query, where } = await import('firebase/firestore');
+  try {
+    const snap = await getDocs(query(collection(db, name), where('status', '==', 'published'), limit(200)));
+    return snap.docs.map((doc) => map(doc.id, doc.data()));
+  } catch (error) {
+    if (isUnavailable(error)) return null;
+    throw error;
+  }
+}
+
+export async function getSensitivityCards(kind = 'featured') {
+  const live = await getPublished('sensitivityCards', toCard);
+  if (live) return { items: selectCards(live, kind), isPlaceholder: false };
+  return result(PLACEHOLDER_CARDS.map((card) => ({ ...card, id: `${kind}-${card.id}` })));
 }
 
 export const getCommunityStats = () => result(PLACEHOLDER_STATS);

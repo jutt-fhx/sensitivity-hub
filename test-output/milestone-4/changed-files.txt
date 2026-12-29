@@ -1,0 +1,10 @@
+MILESTONE-4.md
+firestore.rules.proposed
+src/services/membership.js
+test-output/milestone-4/build.txt
+test-output/milestone-4/emulator-standin-1.txt
+test-output/milestone-4/emulator-standin-2.txt
+test-output/milestone-4/unit.txt
+tests/rules/membership.test.js
+tests/rules/rules.test.js
+SHA256SUMS.txt

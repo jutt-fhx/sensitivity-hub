@@ -1,4 +1,4 @@
-import { getDb } from '../firebase/app.js';
+import { EMULATORS, getDb } from '../firebase/app.js';
 import { getAuthState, subscribeAuth } from './auth.js';
 
 // Persistent favorites live in the signed-in user's own subcollection:
@@ -9,7 +9,7 @@ import { getAuthState, subscribeAuth } from './auth.js';
 // OFF until the Firestore rules have been published AND the emulator tests in
 // tests/rules pass. While false, the Favorite button keeps its current
 // session-only behavior and nothing here touches Firestore.
-export const FAVORITES_SYNC_ENABLED = false;
+export const FAVORITES_SYNC_ENABLED = EMULATORS;
 
 let favoriteIds = new Set();
 let loadedForUid = null;

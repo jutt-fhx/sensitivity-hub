@@ -1,0 +1,30 @@
+Auth: Firebase Auth Emulator (official). Firestore: hidane 0.7.0 stand-in (NOT official).
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+PASS email registration and profile save
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+PASS teams: create, apply, reject, reapply
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+PASS teams: accept, remove, reapply, history
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+PASS teams: cancel, leave, close
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+PASS guilds: create, apply, reject, reapply
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+PASS guilds: accept, remove, reapply, history
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+PASS guilds: cancel, leave, close
+PASS notifications listed and marked read
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+CONSOLE Failed to load resource: net::ERR_NAME_NOT_RESOLVED
+PASS no sideways scrolling on either width
+exit 0

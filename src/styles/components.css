@@ -279,3 +279,8 @@
 @keyframes toast-in { from { opacity: 0; transform: translateY(10px); } }
 @keyframes rise { from { opacity: 0; transform: translateY(14px); } }
 .page-enter > * { animation: rise 0.4s var(--ease) both; }
+
+/* Simple vertical and inline groupings. */
+.stack { display: grid; gap: 12px; align-content: start; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; }
+.stack, .stack > * { min-width: 0; overflow-wrap: anywhere; }

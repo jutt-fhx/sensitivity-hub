@@ -404,6 +404,42 @@ service cloud.firestore {
           && getAfter(decisionSource(request.resource.data.refColl, request.resource.data.refId))
                .data.decidedBy == request.auth.uid;
 
+        // Application received: written by the applicant in the same batch as the
+        // new application, addressed to that listing's leader.
+        allow create: if noticeShape('application.received', 'pending')
+          && request.resource.data.refColl in ['teamApplications', 'guildApplications']
+          && nid == request.resource.data.refColl + '_' + request.resource.data.refId + '_received'
+          && !exists(decisionSource(request.resource.data.refColl, request.resource.data.refId))
+          && getAfter(decisionSource(request.resource.data.refColl, request.resource.data.refId))
+               .data.applicantUid == request.auth.uid
+          && isLeaderUid(targetColl(request.resource.data.refColl),
+               getAfter(decisionSource(request.resource.data.refColl, request.resource.data.refId))
+                 .data.targetId, uid);
+
+        // Membership ended: the other party is told, in the same batch. A member
+        // who leaves notifies the leader; a removal notifies the member.
+        allow create: if request.resource.data.status in ['left', 'removed']
+          && noticeShape('membership.ended', request.resource.data.status)
+          && request.resource.data.refColl in ['teamApplications', 'guildApplications']
+          && nid == request.resource.data.refColl + '_' + request.resource.data.refId + '_ended'
+          && endedNow(request.resource.data.refColl, request.resource.data.refId, uid,
+                      request.resource.data.status);
+
+        // Listing closed: sent by the leader after closing, once per closure, to
+        // current members and pending applicants only.
+        allow create: if noticeShape('listing.closed', 'closed')
+          && request.resource.data.refColl in ['teams', 'guilds']
+          && isLeader(request.resource.data.refColl, request.resource.data.refId)
+          && get(listingPath(request.resource.data.refColl, request.resource.data.refId))
+               .data.status == 'closed'
+          && nid == request.resource.data.refColl + '_' + request.resource.data.refId + '_closed_'
+               + string(get(listingPath(request.resource.data.refColl, request.resource.data.refId))
+                   .data.updatedAt.toMillis())
+          && (exists(memberPath(request.resource.data.refColl, request.resource.data.refId, uid))
+              || get(decisionSource(appCollOf(request.resource.data.refColl),
+                       currentAppId(request.resource.data.refColl, request.resource.data.refId, uid)))
+                   .data.status == 'pending');
+
         // The owner may only flip the read flag.
         allow update: if isOwner(uid)
           && changedKeys().hasOnly(['read'])
@@ -411,6 +447,29 @@ service cloud.firestore {
 
         allow delete: if isOwner(uid);
       }
+    }
+
+    function noticeShape(type, status) {
+      let d = request.resource.data;
+      return signedIn() && notBlocked()
+        && d.keys().hasOnly(['type', 'refColl', 'refId', 'status', 'read', 'createdAt'])
+        && d.keys().hasAll(['type', 'refColl', 'refId', 'status', 'read', 'createdAt'])
+        && d.type == type && d.status == status && d.read == false
+        && isStr(d.refId, 1, 200) && d.createdAt == request.time;
+    }
+
+    function isLeaderUid(coll, id, uid) {
+      return get(listingPath(coll, id)).data.leaderUid == uid;
+    }
+
+    function endedNow(c, appId, recipient, status) {
+      let before = get(decisionSource(c, appId)).data;
+      let now = getAfter(decisionSource(c, appId)).data;
+      return before.status == 'accepted' && now.status == 'ended'
+        && now.endedBy == request.auth.uid
+        && (request.auth.uid == before.applicantUid
+            ? status == 'left' && isLeaderUid(targetColl(c), before.targetId, recipient)
+            : status == 'removed' && recipient == before.applicantUid);
     }
 
     function notifPath(uid, nid) {
@@ -752,9 +811,28 @@ service cloud.firestore {
     }
 
     function appPath(listColl, tid, uid) {
-      return /databases/$(database)/documents/$(appCollOf(listColl))/$(tid + '_' + uid);
+      return /databases/$(database)/documents/$(appCollOf(listColl))/$(existsAfter(slotPath(listColl, tid, uid)) ? getAfter(slotPath(listColl, tid, uid)).data.appId : tid + '_' + uid);
     }
 
+    // The slot names a player's current application for one listing.
+    function slotPath(listColl, tid, uid) {
+      return /databases/$(database)/documents/applicationSlots/$(listColl + '_' + tid + '_' + uid);
+    }
+    function currentAppId(listColl, tid, uid) {
+      return exists(slotPath(listColl, tid, uid)) ? get(slotPath(listColl, tid, uid)).data.appId : tid + '_' + uid;
+    }
+    function hasPrefix(s, p) {
+      return s.size() > p.size() && s[0:p.size()] == p;
+    }
+    // Reapplying: a fresh ID, and only after the current one is finished.
+    function freshReapply(c, appId, tid) {
+      return c != 'tournamentRegistrations'
+        && hasPrefix(appId, tid + '_' + request.auth.uid + '_')
+        && getAfter(slotPath(targetColl(c), tid, request.auth.uid)).data.appId == appId
+        && (!exists(decisionSource(c, currentAppId(targetColl(c), tid, request.auth.uid)))
+            || get(decisionSource(c, currentAppId(targetColl(c), tid, request.auth.uid))).data.status
+                 in ['rejected', 'cancelled', 'ended']);
+    }
     function stillAccepted(listColl, tid, uid) {
       return existsAfter(appPath(listColl, tid, uid))
         && getAfter(appPath(listColl, tid, uid)).data.status == 'accepted';
@@ -765,8 +843,7 @@ service cloud.firestore {
     }
 
     function acceptedApp(listColl, tid, uid) {
-      return getAfter(/databases/$(database)/documents/$(appCollOf(listColl))/$(tid + '_' + uid))
-               .data.status == 'accepted';
+      return getAfter(appPath(listColl, tid, uid)).data.status == 'accepted';
     }
 
     function teamBody(d) {
@@ -841,8 +918,12 @@ service cloud.firestore {
     match /{coll}/{id} {
       allow get, list: if isListing(coll)
         && (resource.data.status == 'published'
-            || resource.data.leaderUid == request.auth.uid
+            || (signedIn() && resource.data.leaderUid == request.auth.uid)
             || hasPerm(modPerm(coll)));
+      // A current member keeps sight of their own team or guild while it is
+      // pending, rejected or closed. Not listable, so it stays out of browsing.
+      allow get: if isListing(coll) && signedIn()
+        && exists(memberPath(coll, id, request.auth.uid));
 
       // The leader creates a listing; it always starts as 'pending'. An ID that
       // was ever deleted can never be used again.
@@ -855,10 +936,13 @@ service cloud.firestore {
         && request.resource.data.updatedAt == request.time
         && !request.resource.data.keys().hasAny(staffOnlyFields());
 
+      // CLOSURE IS PERMANENT (owner policy). A listing whose stored status is
+      // 'closed' can never be written or deleted by any client, Super Admin
+      // included: every update and delete rule below requires notFinal().
       // Leader edits. Content edits send the listing back to 'pending'; the leader
       // may toggle recruiting or close it without a new review. The leader can never
       // publish, change the leader, or gain verification or rank.
-      allow update: if isListing(coll) && notBlocked()
+      allow update: if isListing(coll) && notFinal() && notBlocked()
         && resource.data.leaderUid == request.auth.uid
         && request.resource.data.leaderUid == resource.data.leaderUid
         && request.resource.data.createdAt == resource.data.createdAt
@@ -877,7 +961,7 @@ service cloud.firestore {
       // Moderators: review, take down, verify and rank. Nothing else, never on
       // their own listing (Super Admins included), and always with an audit log. Closing or rejecting
       // does not require the stored content to be valid.
-      allow update: if isListing(coll) && hasPerm(modPerm(coll))
+      allow update: if isListing(coll) && notFinal() && hasPerm(modPerm(coll))
         && resource.data.leaderUid != request.auth.uid
         && changedKeys().hasOnly(['status', 'reviewedBy', 'reviewedAt', 'updatedAt',
                                   'verified', 'rank', 'reviewedRevision', 'logId'])
@@ -886,18 +970,63 @@ service cloud.firestore {
         && request.resource.data.reviewedBy == request.auth.uid
         && request.resource.data.reviewedAt == request.time
         && reviewedCurrent()
+        && (resource.data.status != 'pending'
+            || !(request.resource.data.status in ['published', 'rejected'])
+            || existsAfter(reviewPath(coll, id, request.resource.data.logId)))
         && (listingBody(coll, request.resource.data)
             || (request.resource.data.status in ['rejected', 'closed']
                 && !changedKeys().hasAny(['verified', 'rank'])))
         && pairedLog(coll + '/' + id);
 
       // Leaders close; only a Super Admin deletes, and only with a tombstone.
-      allow delete: if isListing(coll) && isSuperAdmin()
+      allow delete: if isListing(coll) && notFinal() && isSuperAdmin()
         && existsAfter(tombstonePath(coll, id));
+    }
+
+    // Only for rules that already have `resource` (update, delete).
+    function notFinal() {
+      return resource.data.status != 'closed';
+    }
+
+    function reviewPath(coll, id, reviewId) {
+      return /databases/$(database)/documents/$(coll)/$(id)/reviews/$(reviewId);
+    }
+
+    // Immutable history of moderator decisions, with the content that was judged.
+    // Written only in the same batch as the decision it records.
+    match /{coll}/{id}/reviews/{reviewId} {
+      allow get, list: if isListing(coll) && signedIn()
+        && (isLeader(coll, id) || hasPerm(modPerm(coll)));
+      allow create: if isListing(coll) && hasPerm(modPerm(coll)) && notBlocked()
+        && !isLeader(coll, id)
+        && request.resource.data.keys().hasOnly(['decision', 'reviewedBy', 'reviewedAt', 'snapshot'])
+        && request.resource.data.keys().hasAll(['decision', 'reviewedBy', 'reviewedAt', 'snapshot'])
+        && request.resource.data.decision in ['published', 'rejected']
+        && request.resource.data.reviewedBy == request.auth.uid
+        && request.resource.data.reviewedAt == request.time
+        && request.resource.data.snapshot == get(listingPath(coll, id)).data
+        && get(listingPath(coll, id)).data.status == 'pending'
+        && getAfter(listingPath(coll, id)).data.reviewedRevision
+             == get(listingPath(coll, id)).data.updatedAt
+        && getAfter(listingPath(coll, id)).data.status == request.resource.data.decision
+        && getAfter(listingPath(coll, id)).data.logId == reviewId;
+      allow update, delete: if false;
     }
 
     // Permanent markers for deleted listing IDs. Before deleting a listing in the
     // Firebase Console, create its tombstone first (see README).
+    match /applicationSlots/{slotId} {
+      allow get: if signedIn() && (resource == null || resource.data.applicantUid == request.auth.uid);
+      allow create, update: if signedIn() && notBlocked()
+        && request.resource.data.keys().hasOnly(['applicantUid', 'targetId', 'coll', 'appId'])
+        && request.resource.data.applicantUid == request.auth.uid
+        && request.resource.data.coll in ['teams', 'guilds']
+        && slotId == request.resource.data.coll + '_' + request.resource.data.targetId + '_' + request.auth.uid
+        && hasPrefix(request.resource.data.appId, request.resource.data.targetId + '_' + request.auth.uid + '_')
+        && !exists(decisionSource(appCollOf(request.resource.data.coll), request.resource.data.appId))
+        && getAfter(decisionSource(appCollOf(request.resource.data.coll), request.resource.data.appId)).data.status == 'pending';
+    }
+
     match /listingTombstones/{tombId} {
       allow get, list: if isStaff();
       allow create: if isSuperAdmin()
@@ -914,13 +1043,15 @@ service cloud.firestore {
     }
 
     // Members roster. Created only for an accepted application.
-    // Ordinary members cannot list the roster.
+    // The roster is listable by the leader, moderators and current members.
     match /{coll}/{id}/members/{memberUid} {
-      allow get: if isListing(coll)
+      // Never public: a public profile does not reveal who belongs where.
+      allow get: if isListing(coll) && signedIn()
         && (isOwner(memberUid) || isLeader(coll, id) || hasPerm(modPerm(coll))
-            || exists(/databases/$(database)/documents/publicProfiles/$(memberUid)));
-      allow list: if isListing(coll)
-        && (isLeader(coll, id) || hasPerm(modPerm(coll)));
+            || exists(memberPath(coll, id, request.auth.uid)));
+      allow list: if isListing(coll) && signedIn()
+        && (isLeader(coll, id) || hasPerm(modPerm(coll))
+            || exists(memberPath(coll, id, request.auth.uid)));
 
       allow create: if isListing(coll) && notBlocked()
         && (isLeader(coll, id) || hasPerm(modPerm(coll)))
@@ -930,6 +1061,7 @@ service cloud.firestore {
         && request.resource.data.role == 'member'
         && request.resource.data.joinedAt == request.time
         && acceptedApp(coll, id, memberUid)
+        && notClosed(coll, id)
         && existsAfter(mirrorPath(coll, id, memberUid));
 
       allow update: if false;
@@ -979,7 +1111,10 @@ service cloud.firestore {
                                                 'submittedAt', 'updatedAt'])
         && request.resource.data.applicantUid == request.auth.uid
         && isStr(request.resource.data.targetId, 1, 128)
-        && appId == request.resource.data.targetId + '_' + request.auth.uid
+        && ((appId == request.resource.data.targetId + '_' + request.auth.uid
+              && (c == 'tournamentRegistrations'
+                  || !exists(slotPath(targetColl(c), request.resource.data.targetId, request.auth.uid))))
+            || freshReapply(c, appId, request.resource.data.targetId))
         && request.resource.data.status == 'pending'
         && request.resource.data.submittedAt == request.time
         && request.resource.data.updatedAt == request.time
@@ -993,6 +1128,13 @@ service cloud.firestore {
             ? get(listingPath('tournaments', tid)).data.get('registrationOpen', false) == true
             : get(listingPath(targetColl(c), tid)).data.get('recruitmentOpen', false) == true
               && get(listingPath(targetColl(c), tid)).data.leaderUid != request.auth.uid);
+    }
+
+    // Checked before and after the write, so neither an earlier closure nor one
+    // in the same batch lets anyone join.
+    function notClosed(coll, id) {
+      return get(listingPath(coll, id)).data.status != 'closed'
+        && getAfter(listingPath(coll, id)).data.status != 'closed';
     }
 
     function canDecide(c, tid) {
@@ -1010,10 +1152,6 @@ service cloud.firestore {
 
       // Apply again after membership ended: replaces the whole document; the
       // earlier cycle is already preserved in history/.
-      allow update: if (coll == 'teamApplications' || coll == 'guildApplications')
-        && resource.data.status == 'ended'
-        && notBlocked()
-        && validNewApp(coll, appId);
 
       // End an accepted application. The member (left), leader or moderator
       // (removed). The roster entry and mirror must be gone after the batch.
@@ -1045,6 +1183,9 @@ service cloud.firestore {
         && resource.data.status == 'pending'
         && resource.data.applicantUid != request.auth.uid
         && request.resource.data.status in ['accepted', 'rejected']
+        // A closed team or guild takes nobody new; rejecting stays possible.
+        && (coll == 'tournamentRegistrations' || request.resource.data.status != 'accepted'
+            || notClosed(targetColl(coll), resource.data.targetId))
         && changedKeys().hasOnly(['status', 'updatedAt', 'decidedBy', 'decidedAt'])
         && request.resource.data.decidedBy == request.auth.uid
         && request.resource.data.decidedAt == request.time
@@ -1055,7 +1196,8 @@ service cloud.firestore {
       // Only a cancelled application can be removed by its applicant (re-apply).
       // The policy for rejected applications is UNRESOLVED.
       allow delete: if isApplicationColl(coll)
-        && ((isOwner(resource.data.applicantUid) && resource.data.status == 'cancelled')
+        && ((coll == 'tournamentRegistrations'
+              && isOwner(resource.data.applicantUid) && resource.data.status == 'cancelled')
             || (isSuperAdmin()
                 && !exists(memberPath(targetColl(coll), resource.data.targetId,
                                       resource.data.applicantUid))));

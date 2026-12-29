@@ -43,11 +43,11 @@ export function renderSensitivityCards({ query }) {
   results.replaceChildren(skeletonGrid(6));
 
   getSensitivityCards('latest').then(
-    ({ items }) => {
+    ({ items, isPlaceholder }) => {
       const needle = q.toLowerCase();
       const matches = items.filter((card) => {
         const text = `${card.brand} ${card.model}`.toLowerCase();
-        const brandOk = !brand || card.brand.toLowerCase() === brand.name.toLowerCase();
+        const brandOk = !brand || card.brandId === brand.id || card.brand.toLowerCase() === brand.name.toLowerCase();
         return brandOk && (!needle || text.includes(needle));
       });
       if (!matches.length) {
@@ -63,7 +63,7 @@ export function renderSensitivityCards({ query }) {
         return;
       }
       results.replaceChildren(
-        h('p', { class: 'notice notice--inline' }, 'These are layout previews with placeholder data. No real sensitivity values are shown.'),
+        isPlaceholder ? h('p', { class: 'notice notice--inline' }, 'These are layout previews with placeholder data. No real sensitivity values are shown.') : '',
         h('div', { class: 'grid grid--card' }, matches.map(sensitivityCard)),
       );
     },

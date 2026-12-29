@@ -1,0 +1,15 @@
+
+> free-fire-community-hub@0.1.0 build
+> vite build
+
+vite v8.4.4 building client environment for production...
+transforming...
+✓ 52 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                      1.11 kB │ gzip:   0.56 kB
+dist/assets/index-BxSECzsM.css      17.77 kB │ gzip:   4.63 kB
+dist/assets/index-Jz3NAeXi.js      154.69 kB │ gzip:  47.53 kB
+dist/assets/index.esm-Dnw6XFPQ.js  462.20 kB │ gzip: 139.83 kB
+
+✓ built in 1.30s
