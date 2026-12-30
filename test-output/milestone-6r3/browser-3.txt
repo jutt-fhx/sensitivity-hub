@@ -1,0 +1,27 @@
+proposed rules loaded into local emulator
+Auth: Firebase Auth Emulator (official). Firestore: hidane stand-in (NOT official).
+PASS registration; profile typed immediately after sign-up is kept
+PASS sign-out, wrong password refused, existing-account sign-in, session survives refresh
+PASS profile editing persists
+PASS signed-out visitor browses public profiles
+PASS favorite survives refresh and a new browser session
+PASS favorite removal persists; cleared on sign-out
+PASS ordinary user sees no moderation queue
+PASS teams: pending listing hidden from public; no buttons on own listing
+PASS teams: reject, resubmit, stale publish refused, publish, decision history
+PASS teams: unchanged save keeps published; real edit returns to review
+PASS teams: player without a public profile is shown as exactly "Player", no ID fragment
+PASS teams: ordinary member sees member list; names open public profiles
+PASS teams: closed listing offers the leader Reject but not Accept
+PASS teams: received, left, removed and closed notifications; applicant can cancel after closure
+PASS guilds: pending listing hidden from public; no buttons on own listing
+PASS guilds: reject, resubmit, stale publish refused, publish, decision history
+PASS guilds: unchanged save keeps published; real edit returns to review
+PASS guilds: player without a public profile is shown as exactly "Player", no ID fragment
+PASS guilds: ordinary member sees member list; names open public profiles
+PASS guilds: closed listing offers the leader Reject but not Accept
+PASS guilds: received, left, removed and closed notifications; applicant can cancel after closure
+PASS notification history, mark read, mark unread, persisted
+NOT TESTED Google sign-in: Timeout 15000ms exceeded while waiting for event "popup"
+PASS no uncaught page errors; no sideways scrolling on captured screens
+0

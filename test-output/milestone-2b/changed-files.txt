@@ -1,0 +1,12 @@
+MILESTONE-2B.md
+src/components/profileForm.js
+src/data/cardIdentity.js
+src/pages/section.js
+src/services/cardAdmin.js
+src/services/publicProfile.js
+test-output/milestone-2b/build.txt
+test-output/milestone-2b/emulator-standin-1.txt
+test-output/milestone-2b/emulator-standin-2.txt
+test-output/milestone-2b/unit.txt
+tests/rules/card-identity.test.js
+SHA256SUMS.txt

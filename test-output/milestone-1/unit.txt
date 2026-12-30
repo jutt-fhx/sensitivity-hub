@@ -1,0 +1,16 @@
+
+> free-fire-community-hub@0.1.0 test
+> node --test tests/unit/*.test.js
+
+✔ card selection (1.465116ms)
+✔ only boolean true is verified (0.14184ms)
+✔ entry titles (0.114183ms)
+✔ only permission-denied counts as unavailable (0.129405ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 76.558886
