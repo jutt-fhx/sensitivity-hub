@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 // Firestore security rules tests (revision 3).
 //
 // Runs ONLY against the local Firestore emulator with a demo- project ID, so it
@@ -245,7 +246,9 @@ async function decide({ actor, coll, id, applicant, status = 'accepted', notif =
 }
 
 // A moderator write: reviewer stamps, the reviewed revision and the audit log.
-function moderate(actor, coll, id, data, { rev = seedNow, log = true, omit = [] } = {}) {
+async function moderate(actor, coll, id, data, { rev = seedNow, log = true, omit = [] } = {}) {
+  const decides = ['published', 'rejected'].includes(data.status);
+  const snapshot = decides ? await readRaw(coll, id) : null;
   const db = dbOf(actor);
   const logId = `mod${++logSeq}`;
   const payload = { reviewedBy: actor, reviewedAt: T(), updatedAt: T(), logId, ...data };
@@ -254,6 +257,7 @@ function moderate(actor, coll, id, data, { rev = seedNow, log = true, omit = [] 
   const b = writeBatch(db);
   b.update(doc(db, coll, id), payload);
   if (log) b.set(doc(db, 'adminLogs', logId), logDoc(actor, `${coll}/${id}`, 'listing.moderate'));
+  if (snapshot?.status === 'pending') b.set(doc(db, coll, id, 'reviews', logId), { decision: data.status, reviewedBy: actor, reviewedAt: T(), snapshot });
   return b.commit();
 }
 
@@ -851,11 +855,10 @@ describe('team applications: create, read, cancel, decide, ownership', () => {
       await ok(updateDoc(appRef(dbOf(ALICE), ALICE), { status: 'cancelled', updatedAt: T() }));
       await no(updateDoc(appRef(dbOf(ALICE), ALICE), { status: 'pending', updatedAt: T() }));
     });
-    test('only a cancelled application can be deleted by its applicant (re-apply path)', async () => {
-      await no(deleteDoc(appRef(dbOf(ALICE), ALICE)));
+    test('a cancelled application is preserved and cannot be overwritten', async () => {
       await ok(updateDoc(appRef(dbOf(ALICE), ALICE), { status: 'cancelled', updatedAt: T() }));
-      await ok(deleteDoc(appRef(dbOf(ALICE), ALICE)));
-      await ok(setDoc(appRef(dbOf(ALICE), ALICE), appDoc(ALICE, 'teamPub')));
+      await no(deleteDoc(appRef(dbOf(ALICE), ALICE)));
+      await no(setDoc(appRef(dbOf(ALICE), ALICE), appDoc(ALICE, 'teamPub')));
     });
     test('a rejected application cannot be deleted by the applicant', async () => {
       await seedApp('teamApplications', 'teamPub', CAROL, { status: 'rejected' });
@@ -949,17 +952,17 @@ describe('team applications: create, read, cancel, decide, ownership', () => {
       await ok(decide({ actor: BOB, coll: 'teamApplications', id: A(ALICE), applicant: ALICE }));
       await no(setDoc(doc(dbOf(BOB), 'teams', 'teamPub', 'members', ALICE), { uid: ALICE, role: 'leader', joinedAt: T() }));
     });
-    test('roster visibility: member reads own entry; only leader and staff list', async () => {
+    test('roster visibility: members, leader and staff list; outsiders cannot', async () => {
       await ok(accept(BOB));
-      await no(getDocs(collection(dbOf(ALICE), 'teams', 'teamPub', 'members')));
+      await ok(getDocs(collection(dbOf(ALICE), 'teams', 'teamPub', 'members')));
       await ok(getDocs(collection(dbOf(BOB), 'teams', 'teamPub', 'members')));
       await ok(getDocs(collection(dbOf(ADM_TEAMS), 'teams', 'teamPub', 'members')));
       await no(getDocs(collection(dbOf(CAROL), 'teams', 'teamPub', 'members')));
       await no(getDocs(collection(anon(), 'teams', 'teamPub', 'members')));
     });
-    test('a roster entry is publicly readable only if the member opted into a public profile', async () => {
+    test('a public profile does not make a roster entry publicly readable', async () => {
       await ok(accept(BOB));
-      await ok(getDoc(doc(anon(), 'teams', 'teamPub', 'members', ALICE)));
+      await no(getDoc(doc(anon(), 'teams', 'teamPub', 'members', ALICE)));
     });
     test('a member leaves by deleting their own entries; others cannot remove them', async () => {
       await ok(accept(BOB));
@@ -1454,7 +1457,14 @@ const joinedAlice = async () => {
   await seedApp('teamApplications', 'teamPub', ALICE);
   await acceptAlice();
 };
-const reapply = () => setDoc(doc(dbOf(ALICE), 'teamApplications', `teamPub_${ALICE}`), appDoc(ALICE, 'teamPub'));
+const reapply = () => {
+  const db = dbOf(ALICE);
+  const appId = `teamPub_${ALICE}_2`;
+  const b = writeBatch(db);
+  b.set(doc(db, 'teamApplications', appId), appDoc(ALICE, 'teamPub'));
+  b.set(doc(db, 'applicationSlots', `teams_teamPub_${ALICE}`), { applicantUid: ALICE, targetId: 'teamPub', coll: 'teams', appId });
+  return b.commit();
+};
 const rosterEntry = (actor) => {
   const db = dbOf(actor);
   const b = writeBatch(db);
@@ -1500,8 +1510,8 @@ describe('4.4 membership ending and reapplication', () => {
     await endMembership(ALICE, ALICE);
     await ok(reapply());
     await no(rosterEntry(BOB));
-    await ok(acceptAlice());
-    await ok(endMembership(ALICE, ALICE));
+    await ok(decide({ actor: BOB, coll: 'teamApplications', id: `teamPub_${ALICE}_2`, applicant: ALICE, members: true, targetColl: 'teams', targetId: 'teamPub' }));
+    assert.equal((await readRaw('teamApplications', `teamPub_${ALICE}`)).status, 'ended');
   });
   test('reapply respects blocking and recruitment', async () => {
     await endMembership(ALICE, ALICE);
@@ -1614,18 +1624,19 @@ describe('4.4 self-approval', () => {
 });
 
 describe('4.4 roster privacy', () => {
-  test('an ordinary member cannot list or read another private member', async () => {
+  test('current members read the roster; outsiders do not', async () => {
     await joinedAlice();
     await put('teams/teamPub/members/' + CAROL, { uid: CAROL, role: 'member', joinedAt: seedNow });
     const roster = (u) => collection(dbOf(u), 'teams', 'teamPub', 'members');
-    await no(getDocs(roster(ALICE)));
-    await no(getDocs(roster(CAROL)));
+    await ok(getDocs(roster(ALICE))); // Milestone 3 part 4: current members see the roster
+    await ok(getDocs(roster(CAROL)));
     await no(getDocs(collection(anon(), 'teams', 'teamPub', 'members')));
     await ok(getDocs(roster(BOB)));
     await ok(getDocs(roster(ADM_TEAMS)));
-    await no(getDoc(doc(dbOf(ALICE), 'teams', 'teamPub', 'members', CAROL)));
+    await ok(getDoc(doc(dbOf(ALICE), 'teams', 'teamPub', 'members', CAROL))); // current member
     await ok(getDoc(doc(dbOf(CAROL), 'teams', 'teamPub', 'members', CAROL)));
-    await ok(getDoc(doc(dbOf(CAROL), 'teams', 'teamPub', 'members', ALICE))); // ALICE opted into a public profile
+    await ok(getDoc(doc(dbOf(CAROL), 'teams', 'teamPub', 'members', ALICE))); // current member
+    await no(getDoc(doc(anon(), 'teams', 'teamPub', 'members', ALICE)));
   });
 });
 

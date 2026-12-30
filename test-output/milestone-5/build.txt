@@ -1,0 +1,20 @@
+
+> free-fire-community-hub@0.1.0 build
+> vite build
+
+vite v8.4.4 building client environment for production...
+transforming...
+✓ 57 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                      1.11 kB │ gzip:   0.56 kB
+dist/assets/index-BxSECzsM.css      17.77 kB │ gzip:   4.63 kB
+dist/assets/index-C-G8gFvB.js      155.09 kB │ gzip:  47.61 kB
+dist/assets/index.esm-CjNgvnVm.js  581.66 kB │ gzip: 173.67 kB
+
+[plugin builtin:vite-reporter] 
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rolldownOptions.output.codeSplitting to improve chunking: https://rolldown.rs/reference/OutputOptions.codeSplitting
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 394ms

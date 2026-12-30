@@ -1,0 +1,7 @@
+Production-mode build (no VITE_USE_EMULATORS), dummy config:
+moderation -> Page not found | forms: 0 | "Players" heading: 0
+find-a-team -> Find a Team | forms: 0 | "Players" heading: 0
+guild-hub -> Guild Hub | forms: 0 | "Players" heading: 0
+notification-center -> Notification Center | forms: 0 | "Players" heading: 0
+player-profiles -> Player Profiles | forms: 0 | "Players" heading: 0
+player-profiles?id=x -> Player Profiles | forms: 0 | "Players" heading: 0

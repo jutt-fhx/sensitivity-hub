@@ -11,3 +11,4 @@ serviceAccount*.json
 
 # generated copy of the proposed rules for the emulator project
 tests/rules/rules-under-test/
+official-emulator.log

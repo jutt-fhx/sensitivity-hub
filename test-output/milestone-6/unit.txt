@@ -1,0 +1,19 @@
+
+> free-fire-community-hub@0.1.0 test
+> node --test tests/unit/*.test.js
+
+✔ spelling, DPI and sensitivity do not change identity (1.099709ms)
+✔ each identity field matters (0.226597ms)
+✔ the key is a safe document ID (0.105044ms)
+✔ card selection (1.367355ms)
+✔ only boolean true is verified (0.154845ms)
+✔ entry titles (0.118473ms)
+✔ only permission-denied counts as unavailable (0.093771ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 123.832811
