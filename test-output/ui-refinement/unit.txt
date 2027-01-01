@@ -1,0 +1,56 @@
+
+> free-fire-community-hub@0.1.0 test
+> node --test tests/unit/*.test.js
+
+TAP version 13
+# Subtest: spelling, DPI and sensitivity do not change identity
+ok 1 - spelling, DPI and sensitivity do not change identity
+  ---
+  duration_ms: 2.342828
+  type: 'test'
+  ...
+# Subtest: each identity field matters
+ok 2 - each identity field matters
+  ---
+  duration_ms: 0.228856
+  type: 'test'
+  ...
+# Subtest: the key is a safe document ID
+ok 3 - the key is a safe document ID
+  ---
+  duration_ms: 0.130417
+  type: 'test'
+  ...
+# Subtest: card selection
+ok 4 - card selection
+  ---
+  duration_ms: 1.608199
+  type: 'test'
+  ...
+# Subtest: only boolean true is verified
+ok 5 - only boolean true is verified
+  ---
+  duration_ms: 0.505633
+  type: 'test'
+  ...
+# Subtest: entry titles
+ok 6 - entry titles
+  ---
+  duration_ms: 0.150087
+  type: 'test'
+  ...
+# Subtest: only permission-denied counts as unavailable
+ok 7 - only permission-denied counts as unavailable
+  ---
+  duration_ms: 0.828361
+  type: 'test'
+  ...
+1..7
+# tests 7
+# suites 0
+# pass 7
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 287.16637

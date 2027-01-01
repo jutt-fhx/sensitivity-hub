@@ -6,6 +6,7 @@ import { openAuthModal } from './authModal.js';
 import { showToast } from './toast.js';
 import { EMULATORS, getDb } from '../firebase/app.js';
 import { myModeration } from '../services/staff.js';
+import { isSoundEnabled, setSoundEnabled } from '../utils/sound.js';
 
 const PRIMARY = NAV_ITEMS.filter((item) => item.primary);
 const MORE = NAV_ITEMS.filter((item) => !item.primary);
@@ -29,6 +30,14 @@ export function createNavbar(host) {
     h('div', { class: 'container drawer__inner' }, NAV_ITEMS.map((item) => navLink(item, 'drawer__link'))),
   );
   const menuBtn = h('button', { class: 'icon-btn nav__menu', type: 'button', 'aria-label': 'Open menu', 'aria-expanded': 'false', 'aria-controls': 'mobile-drawer' }, icon('menu', 22));
+  const soundBtn = h('button', { class: 'icon-btn sound-toggle', type: 'button', 'aria-pressed': String(isSoundEnabled()), 'aria-label': isSoundEnabled() ? 'Turn interface sounds off' : 'Turn interface sounds on', title: 'Interface sounds' }, icon(isSoundEnabled() ? 'volume' : 'volume-off', 19));
+  soundBtn.addEventListener('click', () => {
+    const enabled = !isSoundEnabled();
+    setSoundEnabled(enabled);
+    soundBtn.setAttribute('aria-pressed', String(enabled));
+    soundBtn.setAttribute('aria-label', enabled ? 'Turn interface sounds off' : 'Turn interface sounds on');
+    soundBtn.replaceChildren(icon(enabled ? 'volume' : 'volume-off', 19));
+  });
 
   function setExplore(open) {
     explorePanel.hidden = !open;
@@ -97,11 +106,12 @@ export function createNavbar(host) {
 
   host.append(
     h('div', { class: 'container nav' },
-      h('a', { class: 'brand', href: href('/'), 'aria-label': `${SITE_NAME} home` }, logoMark(36), h('span', { class: 'brand__text' }, 'FF ', h('em', {}, 'COMMUNITY'), ' HUB')),
+      h('a', { class: 'brand', href: href('/'), 'aria-label': `${SITE_NAME} home` }, h('img', { class: 'brand__logo', src: '/jutt-fhx-logo.webp', alt: 'JUTT FHX Sensitivity System' }), h('span', { class: 'brand__text' }, 'FF ', h('em', {}, 'COMMUNITY'), ' HUB')),
       h('nav', { class: 'nav__links', 'aria-label': 'Primary' }, PRIMARY.map((item) => navLink(item)), explore),
       h('div', { class: 'nav__actions' },
         h('a', { class: 'icon-btn nav__shortcut', href: href('/global-search'), 'aria-label': 'Global Search', 'data-path': '/global-search' }, icon('search', 20)),
         h('a', { class: 'icon-btn nav__shortcut', href: href('/notification-center'), 'aria-label': 'Notification Center', 'data-path': '/notification-center' }, icon('bell', 20)),
+        soundBtn,
         authSlot,
         menuBtn,
       ),

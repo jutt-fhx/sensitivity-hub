@@ -1,6 +1,8 @@
 import './styles/tokens.css';
 import './styles/base.css';
 import './styles/components.css';
+import './styles/polish.css';
+import './utils/sound.js';
 
 import { NAV_ITEMS } from './data/navigation.js';
 import { createRouter } from './router.js';

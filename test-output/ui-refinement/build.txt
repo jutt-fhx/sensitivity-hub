@@ -1,0 +1,1 @@
+Build attempt: npm run build (blocked: vite not installed; npm ci did not complete in the environment)

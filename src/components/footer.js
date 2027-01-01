@@ -1,12 +1,11 @@
 import { h, href } from '../utils/dom.js';
-import { logoMark } from '../utils/icons.js';
 import { NAV_ITEMS } from '../data/navigation.js';
 
 export function createFooter(host) {
   host.append(
     h('div', { class: 'container footer' },
       h('div', { class: 'footer__brand' },
-        h('a', { class: 'brand', href: href('/') }, logoMark(32), h('span', { class: 'brand__text' }, 'FF ', h('em', {}, 'COMMUNITY'), ' HUB')),
+        h('a', { class: 'brand', href: href('/') }, h('img', { class: 'brand__logo brand__logo--footer', src: '/jutt-fhx-logo.webp', alt: 'JUTT FHX Sensitivity System' }), h('span', { class: 'brand__text' }, 'FF ', h('em', {}, 'COMMUNITY'), ' HUB')),
         h('p', {}, 'A community-built hub for Free Fire players.'),
       ),
       h('nav', { class: 'footer__links', 'aria-label': 'Sections' },

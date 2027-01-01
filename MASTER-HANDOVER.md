@@ -610,3 +610,32 @@ PRESERVE THE PROJECT.
 CONTINUE DEVELOPMENT.
 VERIFY EVERYTHING.
 NEVER RESTART WITHOUT AUTHORIZATION.
+---
+
+# UI REFINEMENT CHECKPOINT — JUTT FHX BRANDING (2027-01-01)
+
+The owner authorized a visual refinement pass and supplied the JUTT FHX circular gold/black logo.
+
+Implemented in this checkpoint:
+- Added `public/jutt-fhx-logo.webp` using the owner's supplied logo asset.
+- Applied the logo to the site header, homepage hero, footer and browser favicon.
+- Added `src/styles/polish.css` with premium black/gold surfaces, layered lighting, restrained card sheen, section/card entrance transitions, refined buttons, header, page bands, and responsive sizing.
+- Added an interface-sound control to the header. Sound is OFF by default and can be enabled by the visitor; short synthesized UI ticks use the Web Audio API only after opt-in. The preference is stored locally. No external audio assets or autoplay are used.
+- Added reduced-motion handling and retained the existing color palette and Vanilla JS/Vite/Firebase architecture.
+
+Validation in this environment:
+- `node --check` passed for changed JavaScript modules.
+- `npm test`: 7/7 existing unit tests passed, but runtime was Node v22.16.0, below the repository requirement `>=24.12.0`; treat this as preliminary only.
+- `npm run build` could not run because Vite was not installed. `npm ci` was attempted but did not complete in the available execution window; no successful dependency installation is claimed.
+- Official Firebase emulator tests and browser tests were not run in this visual-only pass.
+
+Production and security:
+- No Firebase configuration, Firestore rules, live data, deployment settings, GitHub workflows, or hosting configuration were changed.
+- No deployment, push, merge, or publication was performed.
+- This pass does not implement the remaining product roadmap. The earlier handover's security gate remains in force: official Firestore emulator verification is required before moving to tournaments or enabling gated production features.
+
+Next safe engineering steps:
+1. Re-run `npm ci` with Node >=24.12.0 in a network-enabled environment.
+2. Run the production build and browser visual checks at desktop and mobile sizes.
+3. Verify the logo and sound toggle in a browser; test keyboard use and reduced-motion settings.
+4. Continue the existing security-verification gate and approved roadmap only after required emulator checks.
